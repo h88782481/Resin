@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,15 +54,38 @@ type OutboundPool interface {
 
 // OutboundManager manages outbound lifecycle and provides unified HTTP execution.
 type OutboundManager struct {
-	pool      OutboundPool
-	builder   OutboundBuilder
-	pickRelay func(node.Hash, string) (node.Hash, error)
-	lifecycle atomic.Uint64
-	drained   chan struct{}
+	pool          OutboundPool
+	builder       OutboundBuilder
+	pickRelay     func(node.Hash, string) (node.Hash, error)
+	pathMu        sync.Mutex
+	paths         map[node.Hash]*fixedPath
+	refs          map[node.Hash]int
+	onPathEvicted func(node.Hash)
+	lifecycle     atomic.Uint64
+	drained       chan struct{}
 }
 
 func NewOutboundManager(pool OutboundPool, builder OutboundBuilder) *OutboundManager {
-	return &OutboundManager{pool: pool, builder: builder, drained: make(chan struct{})}
+	return &OutboundManager{
+		pool:    pool,
+		builder: builder,
+		paths:   make(map[node.Hash]*fixedPath),
+		refs:    make(map[node.Hash]int),
+		drained: make(chan struct{}),
+	}
+}
+
+func (m *OutboundManager) GetEntry(hash node.Hash) (*node.NodeEntry, bool) {
+	return m.pool.GetEntry(hash)
+}
+
+func (m *OutboundManager) RangeNodes(fn func(node.Hash, *node.NodeEntry) bool) {
+	m.pool.RangeNodes(fn)
+}
+
+// SetOnPathEvicted must run before serving proxy traffic.
+func (m *OutboundManager) SetOnPathEvicted(fn func(node.Hash)) {
+	m.onPathEvicted = fn
 }
 
 // SetRelayPicker must run before starting outbound/probe workers.
@@ -173,6 +197,7 @@ func (m *OutboundManager) Close() error {
 		close(m.drained)
 	}
 	<-m.drained
+	m.clearPaths()
 	m.pool.RangeNodes(func(_ node.Hash, entry *node.NodeEntry) bool {
 		m.RemoveNodeOutbound(entry)
 		return true
@@ -191,6 +216,7 @@ func (m *OutboundManager) RemoveNodeOutbound(entry *node.NodeEntry) {
 	if old != nil {
 		closeOutbound(*old)
 	}
+	m.evictNodePaths(entry)
 }
 
 // WarmupAll iterates all nodes in the pool and ensures each has an outbound.

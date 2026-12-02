@@ -587,6 +587,26 @@ func TestLoadEnvConfig_InvalidProxyTransportSettings(t *testing.T) {
 	assertContains(t, err.Error(), "RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST")
 }
 
+func TestLoadEnvConfig_ManualAccountIdleTTL(t *testing.T) {
+	setEnvs(t, requiredEnvs())
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertEqual(t, "ManualAccountIdleTTL", cfg.ManualAccountIdleTTL, 24*time.Hour)
+
+	t.Setenv("RESIN_MANUAL_ACCOUNT_IDLE_TTL", "0")
+	cfg, err = LoadEnvConfig()
+	if err != nil || cfg.ManualAccountIdleTTL != 0 {
+		t.Fatalf("zero idle TTL: cfg=%v err=%v", cfg, err)
+	}
+
+	t.Setenv("RESIN_MANUAL_ACCOUNT_IDLE_TTL", "-1s")
+	if _, err := LoadEnvConfig(); err == nil {
+		t.Fatal("expected error for negative RESIN_MANUAL_ACCOUNT_IDLE_TTL")
+	}
+}
+
 // --- test helpers ---
 
 func assertEqual[T comparable](t *testing.T, name string, got, want T) {

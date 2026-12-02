@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	sJson "github.com/sagernet/sing/common/json"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 )
@@ -132,14 +133,18 @@ func NewSingboxBuilderWithConfig(cfg SingboxBuilderConfig) (*SingboxBuilder, err
 // type/tag fields) into a real adapter.Outbound and runs it through the
 // lifecycle stages.
 func (b *SingboxBuilder) Build(rawOptions json.RawMessage) (adapter.Outbound, error) {
-	return b.build(rawOptions, nil)
+	return b.build(rawOptions, nil, nil)
 }
 
 func (b *SingboxBuilder) BuildWithDetour(rawOptions json.RawMessage, upstream adapter.Outbound) (adapter.Outbound, error) {
-	return b.build(rawOptions, upstream)
+	return b.build(rawOptions, upstream, nil)
 }
 
-func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outbound) (adapter.Outbound, error) {
+func (b *SingboxBuilder) buildWithDirectWrapper(rawOptions json.RawMessage, wrap func(N.Dialer) adapter.Outbound) (adapter.Outbound, error) {
+	return b.build(rawOptions, nil, wrap)
+}
+
+func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outbound, wrapDirect func(N.Dialer) adapter.Outbound) (adapter.Outbound, error) {
 	ctx := b.ctx
 	// 1. Parse via official option.Outbound path (strips type/tag, creates
 	//    typed options via OutboundOptionsRegistry + badjson.UnmarshallExcluded).
@@ -148,13 +153,18 @@ func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outb
 		return nil, fmt.Errorf("parse outbound options: %w", err)
 	}
 	options, canDetour := outboundConfig.Options.(option.DialerOptionsWrapper)
+	serverOpts, hasServer := outboundConfig.Options.(option.ServerOptionsWrapper)
 	observeServer := false
 	if upstream == nil && canDetour && options.TakeDialerOptions().Detour == "" {
-		// Observe server TCP dials through the same scoped detour mechanism.
-		// Packet transports retain their native dialer defaults and lifecycle.
-		switch outboundConfig.Type {
-		case "socks", "http", "ssh", "shadowsocks", "vmess", "vless", "trojan", "anytls":
-			observeServer = true
+		if wrapDirect != nil {
+			observeServer = hasServer
+		} else {
+			// Observe server TCP dials through the same scoped detour mechanism.
+			// Packet transports retain their native dialer defaults and lifecycle.
+			switch outboundConfig.Type {
+			case "socks", "http", "ssh", "shadowsocks", "vmess", "vless", "trojan", "anytls":
+				observeServer = true
+			}
 		}
 	}
 	if upstream != nil || observeServer {
@@ -167,12 +177,16 @@ func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outb
 		dial := options.TakeDialerOptions()
 		if observeServer {
 			service.MustRegister[adapter.DNSRouter](ctx, &serverDNSRouter{DNSRouter: service.FromContext[adapter.DNSRouter](ctx)})
-			server := outboundConfig.Options.(option.ServerOptionsWrapper).TakeServerOptions()
+			server := serverOpts.TakeServerOptions()
 			base, err := dialer.New(ctx, dial, server.ServerIsDomain())
 			if err != nil {
 				return nil, fmt.Errorf("create server dialer: %w", err)
 			}
-			upstream = &serverDialer{Adapter: newChainAdapter(), Dialer: base}
+			if wrapDirect != nil {
+				upstream = wrapDirect(base)
+			} else {
+				upstream = &serverDialer{Adapter: newChainAdapter(), Dialer: base}
+			}
 			// The wrapped original dialer already resolves the server. Resolving
 			// outside it would lose attribution and change address fallback.
 			dial.DomainResolver = nil

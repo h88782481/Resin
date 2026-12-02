@@ -125,6 +125,10 @@ func (p *Platform) evaluateNode(
 		return false
 	}
 
+	if p.AllocationPolicy == AllocationPolicyManual {
+		return entry.MatchTagFilter(p.RegexFilters, subLookup)
+	}
+
 	// 1. Healthy for routing (outbound ready + circuit not open).
 	if !entry.IsHealthy() {
 		return false

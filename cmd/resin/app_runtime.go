@@ -160,15 +160,27 @@ func (a *resinApp) initTopologyRuntime(engine *state.StateEngine) (*netutil.Retr
 		P2CWindow: func() time.Duration {
 			return time.Duration(runtimeConfigSnapshot(a.runtimeCfg).P2CLatencyWindow)
 		},
+		ManualIdleTTL: func() time.Duration {
+			return a.envCfg.ManualAccountIdleTTL
+		},
 		NodeTagResolver: a.topoRuntime.pool.ResolveNodeDisplayTag,
+		OnPathRef:       a.topoRuntime.outboundMgr.AdjustPathRef,
+		OnSweepPaths:    a.topoRuntime.outboundMgr.PrunePaths,
+		OnManualEvict: func(platformID, account string, nowNs int64) {
+			if err := engine.DeleteExpiredManualAssignment(platformID, account, nowNs); err != nil {
+				log.Printf("Delete expired manual assignment (%s, %s): %v", platformID, account, err)
+			}
+		},
 		// Lease events are emitted synchronously on routing paths.
 		// Keep this callback lightweight and non-blocking.
 		OnLeaseEvent: func(e routing.LeaseEvent) {
-			switch e.Type {
-			case routing.LeaseCreate, routing.LeaseTouch, routing.LeaseReplace:
-				engine.MarkLease(e.PlatformID, e.Account)
-			case routing.LeaseRemove, routing.LeaseExpire:
-				engine.MarkLeaseDelete(e.PlatformID, e.Account)
+			if !e.Manual {
+				switch e.Type {
+				case routing.LeaseCreate, routing.LeaseTouch, routing.LeaseReplace:
+					engine.MarkLease(e.PlatformID, e.Account)
+				case routing.LeaseRemove, routing.LeaseExpire:
+					engine.MarkLeaseDelete(e.PlatformID, e.Account)
+				}
 			}
 			a.onLeaseEventForMetrics(e)
 		},
@@ -267,6 +279,13 @@ func (a *resinApp) bootstrapFromPersistence(engine *state.StateEngine) error {
 	} else if len(leases) > 0 {
 		a.topoRuntime.router.RestoreLeases(leases)
 		log.Printf("Restored %d leases from cache.db", len(leases))
+	}
+	assignments, err := engine.ListManualAssignments()
+	if err != nil {
+		return fmt.Errorf("load manual assignments: %w", err)
+	}
+	if err := a.topoRuntime.router.RestoreManualAssignments(assignments); err != nil {
+		return fmt.Errorf("restore manual assignments: %w", err)
 	}
 
 	flushReaders := newFlushReaders(a.topoRuntime.pool, a.topoRuntime.subManager, a.topoRuntime.router)
@@ -382,6 +401,7 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 		ProbeMgr:       a.topoRuntime.probeMgr,
 		GeoIP:          a.geoSvc,
 		MatcherRuntime: a.accountMatcher,
+		OutboundMgr:    a.topoRuntime.outboundMgr,
 	}
 
 	apiSrv := api.NewServerWithAddress(
@@ -411,11 +431,12 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 	if a.transportPool == nil {
 		a.transportPool = proxy.NewOutboundTransportPool(outboundTransportCfg)
 	}
+	a.topoRuntime.outboundMgr.SetOnPathEvicted(a.transportPool.Evict)
 
 	forwardProxy := proxy.NewForwardProxy(proxy.ForwardProxyConfig{
 		ProxyToken:        a.envCfg.ProxyToken,
 		Router:            a.topoRuntime.router,
-		Pool:              a.topoRuntime.pool,
+		Pool:              a.topoRuntime.outboundMgr,
 		Health:            a.topoRuntime.pool,
 		Events:            proxyEvents,
 		MetricsSink:       a.metricsManager,
@@ -427,7 +448,7 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 	reverseProxy := proxy.NewReverseProxy(proxy.ReverseProxyConfig{
 		ProxyToken:        a.envCfg.ProxyToken,
 		Router:            a.topoRuntime.router,
-		Pool:              a.topoRuntime.pool,
+		Pool:              a.topoRuntime.outboundMgr,
 		PlatformLookup:    a.topoRuntime.pool,
 		Health:            a.topoRuntime.pool,
 		Matcher:           a.accountMatcher,
@@ -440,7 +461,7 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 	socks5Inbound := proxy.NewSocks5Inbound(proxy.Socks5InboundConfig{
 		ProxyToken:       a.envCfg.ProxyToken,
 		Router:           a.topoRuntime.router,
-		Pool:             a.topoRuntime.pool,
+		Pool:             a.topoRuntime.outboundMgr,
 		Health:           a.topoRuntime.pool,
 		Events:           proxyEvents,
 		MetricsSink:      a.metricsManager,

@@ -1,5 +1,6 @@
 import { apiRequest } from "../../lib/api-client";
 import type {
+  LeaseProbeResult,
   ListPlatformLeasesInput,
   PageResponse,
   Platform,
@@ -58,6 +59,7 @@ function normalizePlatformPage(raw: PageResponse<ApiPlatform>): PageResponse<Pla
 
 function normalizeLease(raw: ApiPlatformLease): PlatformLease {
   return {
+    hops: raw.hops,
     platform_id: typeof raw.platform_id === "string" ? raw.platform_id : "",
     account: typeof raw.account === "string" ? raw.account : "",
     node_hash: typeof raw.node_hash === "string" ? raw.node_hash : "",
@@ -160,6 +162,19 @@ export async function listPlatformLeases(id: string, input: ListPlatformLeasesIn
 export async function deletePlatformLease(id: string, account: string): Promise<void> {
   await apiRequest<void>(`${basePath}/${id}/leases/${encodeURIComponent(account)}`, {
     method: "DELETE",
+  });
+}
+
+export function assignPlatformLease(id: string, account: string, hops: string[]): Promise<void> {
+  return apiRequest<void>(`${basePath}/${id}/leases/${encodeURIComponent(account)}`, {
+    method: "PUT",
+    body: { hops },
+  });
+}
+
+export function probePlatformLease(id: string, account: string): Promise<LeaseProbeResult> {
+  return apiRequest<LeaseProbeResult>(`${basePath}/${id}/leases/${encodeURIComponent(account)}/actions/probe`, {
+    method: "POST",
   });
 }
 

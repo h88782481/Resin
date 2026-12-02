@@ -1,14 +1,20 @@
 package proxy
 
 import (
+	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/outbound"
 	"github.com/Resinat/Resin/internal/routing"
 	"github.com/sagernet/sing-box/adapter"
 )
 
 type routedOutbound struct {
-	Route    routing.RouteResult
-	Outbound adapter.Outbound
+	Route         routing.RouteResult
+	Outbound      adapter.Outbound
+	transportHash node.Hash
+}
+
+type hopPathResolver interface {
+	ResolveHops(hops []node.Hash) (adapter.Outbound, error)
 }
 
 func resolveRoutedOutbound(
@@ -21,6 +27,21 @@ func resolveRoutedOutbound(
 	result, err := router.RouteRequest(platformName, account, target)
 	if err != nil {
 		return routedOutbound{}, mapRouteError(err)
+	}
+	if len(result.Hops) > 0 {
+		resolver, ok := pool.(hopPathResolver)
+		if !ok {
+			return routedOutbound{}, ErrNoAvailableNodes
+		}
+		ob, err := resolver.ResolveHops(result.Hops)
+		if err != nil {
+			return routedOutbound{}, ErrNoAvailableNodes
+		}
+		return routedOutbound{
+			Route:         result,
+			Outbound:      ob,
+			transportHash: node.PathHash(result.Hops),
+		}, nil
 	}
 
 	entry, ok := pool.GetEntry(result.NodeHash)
@@ -46,7 +67,8 @@ func resolveRoutedOutbound(
 	}
 
 	return routedOutbound{
-		Route:    result,
-		Outbound: *obPtr,
+		Route:         result,
+		Outbound:      *obPtr,
+		transportHash: result.NodeHash,
 	}, nil
 }

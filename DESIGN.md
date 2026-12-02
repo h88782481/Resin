@@ -33,7 +33,7 @@
 * RegionFilters：一个地区列表。小写 ISO codes (e.g., "hk", "us")。节点的出口 IP 地区属于该列表才符合条件。空表示不做地区筛选。
 * 反向代理 Account 为空时的行为：随机路由 / 固定 Header 提取 / 按 Account Header Rule 提取。
 * 反向代理匹配 Account 失败后的行为：随机路由 或 拒绝请求。默认是随机路由。
-* 分配新节点的策略：偏好低延迟、偏好闲置 IP、均衡。默认是均衡。
+* 节点分配策略支持均衡（默认）、偏好低延迟、偏好闲置 IP 和手动分配。所有策略的 `StickyTTL` 为 `0` 时租约永久有效。
 
 > 默认平台：系统有一个名为 Default 的平台。该平台不可删除，数据库不存在时自动创建。
 
@@ -531,6 +531,8 @@ Resin 内置了 GeoIP 服务，用于支持 Platform 的 RegionFilters 功能。
 * **查询**：提供 `Lookup(ip netip.Addr) string` 接口，返回 ISO 3166-1 alpha-2 小写国家代码（如 "cn", "us", "hk"）。
 
 ## 节点路由策略
+- 手动模式按账号绑定有序节点。新账号进入待分配列表，空账号和待分配账号的请求均被拒绝。手动平台的可路由视图包含全部所属订阅已启用且匹配平台标签规则的节点（不要求通过本机单跳探测或出口区域过滤，以支持中转跳板与仅跳板可达的落地节点）；管理员从中选取一跳或多跳，末跳是出口。任一跳被移除或脱离平台范围时请求失败，配置保留。手动模式不套用订阅的自动跳板，也不走本机直连规则。
+- 手动租约从管理员保存时计时，到期后账号重新待分配，新请求和新隧道必须重新分配，已建立的隧道不受影响。管理员修改或删除分配后，不再被引用的多跳链路会被关闭。平台在手动和自动策略之间切换时，清空该平台的全部租约和待分配账号。
 - 随机模式：从指定平台的节点池中，根据算法概率性选择一个节点。
 - 粘性模式：
   - 逻辑：
@@ -541,15 +543,14 @@ Resin 内置了 GeoIP 服务，用于支持 Platform 的 RegionFilters 功能。
 
 ### 路由数据结构
 
-每个 Platform 维护自己**独立**的租约表。表结构：xsync.Map<Account, Lease>。Lease 包含：
-* NodeHash：当前绑定的节点 Hash
-* EgressIP：锚定的出口 IP
-* Expiry：租约过期时间（UnixNano）。一个租约的过期时间固定，不会续期。
-* LastAccessed：最后访问时间
+每个 Platform 维护独立的路由状态 `PlatformRoutingState`：
+* `Leases`（`xsync.Map<Account, Lease>`）：活跃租约表（同时承载自动粘性租约与生效中的手动多跳租约）。Lease 包含 `NodeHash`、`Hops`（手动路径）、`EgressIP`、`Expiry`（`0` 表示永久）、`LastAccessed`。
+* `IPLoadStats`（`xsync.Map<EgressIP, int>`）：原子计数当前平台每个出口 IP 的活跃租约数，由 `LeaseTable` 增删与出口 IP 刷新统一维护。
+* `Pending`（`xsync.Map<Account, PendingManual>`）：手动平台待分配队列，轻量承载首次待分配与已到期（保留 `Hops` 以便续期回显）账号。
 
-另外，每个 Platform 维护一个出口 IP 租约数表 IPLoadStats。xsync.Map<EgressIP, int>。用于原子计数每个出口 IP 当前的租约数。当租约增加、删除的时候，都要相应更新 IPLoadStats。
+手动分配的配置持久化在 `state.db` 的 `manual_assignments` 表中，重启后恢复；到期后从 `Leases` 移入 `Pending` 变为待分配状态。从未分配与到期转待分配的账号共享 `RESIN_MANUAL_ACCOUNT_IDLE_TTL` 空闲超时策略，超时后自动清理内存与数据库中的已过期记录。
 
-### 路由整体流程
+### 自动策略的路由流程
 请求到来时，如果 Account 为空，走随机路由，并且不分配新租约表项；否则，查询租约表：
 * 查到表项过期：删除表项，视为没查到。
 * 没查到表项：使用随机路由算法，并分配一个新租约表项。
@@ -592,7 +593,7 @@ Resin 内置了 GeoIP 服务，用于支持 Platform 的 RegionFilters 功能。
 如果找不到同 IP 点节点，就走随机分配。
 注意：如果是同 IP 轮换，属于就地更新 Lease 的节点，不修改 Expiry。如果是随机分配，要释放旧租约，分配全新租约，Expiry 也是新的。
 
-## 租约生命周期
+## 自动租约生命周期
 | 事件 | 行为 |
 |------|------|
 | 首次请求 | 随机选择节点，创建 Lease |
@@ -647,6 +648,7 @@ Resin 项目中所有的数据库都设计为单写，不会有多进程写入�
 #### state.db
 * system_config(config_json, version, updated_at_ns)
 * platforms(id PK, name UNIQUE, sticky_ttl_ns, regex_filters_json, region_filters_json, reverse_proxy_miss_action, reverse_proxy_empty_account_behavior, reverse_proxy_fixed_account_header, allocation_policy, passive_circuit_breaker_disabled, updated_at_ns)
+* manual_assignments(platform_id, account, hops_json, created_at_ns, expiry_ns, PK(platform_id,account))。删除平台或退出手动模式时显式清空。
 * subscriptions(id PK, name, url, update_interval_ns, enabled, default_routing_disabled, ephemeral, chain_proxy, chain_relay, created_at_ns, updated_at_ns)
 * account_header_rules(url_prefix PK, headers_json, updated_at_ns)
 
@@ -663,8 +665,8 @@ Resin 项目中所有的数据库都设计为单写，不会有多进程写入�
 > node 不用持久化保存 error 状态。恢复的时候如果节点启动失败，自然会产生错误状态。
 
 ### 写入语义
-强状态（配置/平台/订阅）走 StateEngine + state.db 事务，提交成功才返回成功。
-弱状态（节点信息 / leases）走脏集合，批量写 cache.db。并且利用脏集合实现仅写脏数据，避免全量写。只有集合满或者定时器触发才 flush，避免频繁写盘。
+强状态（配置/平台/订阅/手动分配）走 StateEngine + state.db 事务，提交成功才返回成功。
+弱状态（节点信息 / 自动租约）走脏集合，批量写 cache.db。并且利用脏集合实现仅写脏数据，避免全量写。只有集合满或者定时器触发才 flush，避免频繁写盘。
 
 由于 entry 的写回顺序无关紧要，因此采用脏集合而不是脏队列。脏集合的优势在于对于同一个元素的修改只会保留最后一次，避免重复写入。为每个数据库表构建一个 xsync 集合，key 是表的主键。value 的状态可以是 Upsert 或者 Delete。
 
@@ -720,8 +722,8 @@ Resin 项目中所有的数据库都设计为单写，不会有多进程写入�
     * 重建逻辑复用运行时的标准流程：遍历所有已启用订阅的节点，进行相应筛选。
 
 7. 恢复租约
-    * 从 `cache.db` 加载 `leases`。
-    * 租约信息加入租约表 与 IPLoadStats。
+    * 从 `cache.db` 加载自动租约，恢复租约表和 IPLoadStats。
+    * 从 `state.db` 加载手动分配。节点暂时缺失时保留配置，各跳在路由时检查。
 
 8. 启动后台服务
     * 第一批启动
@@ -1250,7 +1252,7 @@ Body（partial patch 示例）：
   "reverse_proxy_miss_action": "TREAT_AS_EMPTY|REJECT",
   "reverse_proxy_empty_account_behavior": "RANDOM|FIXED_HEADER|ACCOUNT_HEADER_RULE",
   "reverse_proxy_fixed_account_header": "Authorization\nX-Account-Id",
-  "allocation_policy": "BALANCED|PREFER_LOW_LATENCY|PREFER_IDLE_IP",
+  "allocation_policy": "BALANCED|PREFER_LOW_LATENCY|PREFER_IDLE_IP|MANUAL",
   "passive_circuit_breaker_disabled": false,
   "updated_at": "2026-02-10T12:34:56Z"
 }
@@ -1293,10 +1295,10 @@ Body：
 关键校验：
 
 * `name`：trim 后需非空、全局唯一；不能为保留名 `Default` 或 `api`（大小写不敏感）；且不能包含 `.:|/\@?#%~`、空格、tab、换行、回车。
-* `sticky_ttl`：合法 Go duration。
+* `sticky_ttl`：非负 Go duration，`"0"` 或 `"0s"` 表示永久有效，留空则使用环境默认时长（编辑留空重置为环境默认时长）。修改平台时长适用于之后创建或重新分配的租约。
 * `regex_filters`：节点标签过滤规则列表，语义与校验见“节点标签过滤规则”。
 * `region_filters`：每项为 ISO 3166-1 alpha-2 小写代码。
-* 枚举字段：`reverse_proxy_miss_action` 仅 `TREAT_AS_EMPTY|REJECT`；`reverse_proxy_empty_account_behavior` 仅 `RANDOM|FIXED_HEADER|ACCOUNT_HEADER_RULE`；`allocation_policy` 仅 `BALANCED|PREFER_LOW_LATENCY|PREFER_IDLE_IP`。
+* `reverse_proxy_miss_action` 支持 `TREAT_AS_EMPTY|REJECT`，`reverse_proxy_empty_account_behavior` 支持 `RANDOM|FIXED_HEADER|ACCOUNT_HEADER_RULE`，`allocation_policy` 支持 `BALANCED|PREFER_LOW_LATENCY|PREFER_IDLE_IP|MANUAL`。
 * `passive_circuit_breaker_disabled`：布尔值。设为 `true` 后，此 Platform 的用户代理请求失败不会增加节点熔断计数；主动探测不受影响。成功请求仍会清除节点连续失败计数并可恢复熔断节点。
 * 组合约束：当 `reverse_proxy_empty_account_behavior=FIXED_HEADER` 时，`reverse_proxy_fixed_account_header` 必填；其值支持多行，每行一个合法 HTTP Header 字段名（会按顺序尝试提取）。
 
@@ -1867,9 +1869,15 @@ Query（可选）：
 
 支持的 `sort_by`：`account`、`expiry`、`last_accessed`。默认按 `expiry` `asc` 排序。
 
+手动平台的列表和详情使用同一结构。`node_hash` 为空表示待分配。保存过的账号带有 `hops` 数组，按连接顺序列出各跳的 `hash` 和 `tag`，到期后仍可查看。首次待分配的账号省略 `hops`。有 `node_hash` 且 `expiry` 为空表示永久有效。
+
 #### 获取租约
 
 **GET** `/platforms/{platform_id}/leases/{account}`
+
+#### 手动分配租约
+
+**PUT** `/platforms/{platform_id}/leases/{account}` 接受 `{"hops":["第一跳的节点哈希","出口的节点哈希"]}`，单跳只传一个哈希。成功返回 `204`。必须使用控制面权限，节点须互不重复且属于当前平台的可路由视图。手动平台禁止通过代理令牌继承租约。
 
 #### 释放租约（运维手动驱逐）
 
@@ -2399,19 +2407,20 @@ GeoIP 与订阅的下载都有错误重试的需求。
 * `RESIN_MAX_LATENCY_TABLE_ENTRIES`：每个节点延迟表中“普通站点 LRU 区”的最大表项数。默认 12，最大 32（超限启动失败）。
 * `RESIN_PROBE_CONCURRENCY`：节点探测的最大并发数量。默认 1000，最大 10000（超限启动失败）。
 * `RESIN_GEOIP_UPDATE_SCHEDULE`：GeoIP 数据库自动更新的 Cron 表达式。默认 "0 7 * * *"。
-* `RESIN_DEFAULT_PLATFORM_STICKY_TTL`：默认平台粘性会话时长。默认 "168h"。
+* `RESIN_DEFAULT_PLATFORM_STICKY_TTL`：默认平台粘性会话时长，默认 `168h`，`0` 表示永久。
 * `RESIN_DEFAULT_PLATFORM_REGEX_FILTERS`：默认平台节点标签过滤规则（JSON 字符串数组）。默认 `[]`。
 * `RESIN_DEFAULT_PLATFORM_REGION_FILTERS`：默认平台地区过滤器（JSON 字符串数组，小写 ISO 3166-1 alpha-2）。默认 `[]`。
 * `RESIN_DEFAULT_PLATFORM_REVERSE_PROXY_MISS_ACTION`：默认平台反代 miss 行为。枚举：`TREAT_AS_EMPTY|REJECT`。默认 `TREAT_AS_EMPTY`。
 * `RESIN_DEFAULT_PLATFORM_REVERSE_PROXY_EMPTY_ACCOUNT_BEHAVIOR`：默认平台在反代 Account 为空时的行为。枚举：`RANDOM|FIXED_HEADER|ACCOUNT_HEADER_RULE`。默认 `ACCOUNT_HEADER_RULE`。
 * `RESIN_DEFAULT_PLATFORM_REVERSE_PROXY_FIXED_ACCOUNT_HEADER`：默认平台固定提取 Header 列表（多行，每行一个 Header）。仅当上项为 `FIXED_HEADER` 时必须至少提供一个合法 Header。默认 `Authorization`。
-* `RESIN_DEFAULT_PLATFORM_ALLOCATION_POLICY`：默认平台分配策略。枚举：`BALANCED|PREFER_LOW_LATENCY|PREFER_IDLE_IP`。默认 `BALANCED`。
+* `RESIN_DEFAULT_PLATFORM_ALLOCATION_POLICY` 支持 `BALANCED|PREFER_LOW_LATENCY|PREFER_IDLE_IP|MANUAL`，默认 `BALANCED`。
+* `RESIN_MANUAL_ACCOUNT_IDLE_TTL`：手动分配平台中待分配账号（含新账号与已到期账号）的空闲清理时长，默认 `24h`，`0` 表示不自动清理。
 * `RESIN_PROBE_TIMEOUT`：单次探测请求超时。默认 "15s"。
 * `RESIN_RESOURCE_FETCH_TIMEOUT`：资源下载（订阅/GeoIP）单次尝试超时。默认 "30s"。
 * `RESIN_NODE_DNS_UPSTREAMS`：Resin 托管节点域名解析上游，JSON 字符串数组。默认值为 `["https://doh.pub/dns-query","https://dns.alidns.com/dns-query","tls://223.5.5.5?sni=dns.alidns.com","local"]`；设置后完全按数组顺序作为 failover 链。仅作用于内部 sing-box builder 解析节点域名，不影响订阅下载、GeoIP 下载等其他资源下载路径。
   * 支持：`local`、`udp://host[:port]`、`tcp://host[:port]`、`tls://host[:port]?sni=name`、`quic://host[:port]?sni=name`、`https://host[:port][/path]?sni=name&bootstrap=local`、`h3://host[:port][/path]?sni=name&bootstrap=local`。
   * 默认端口由传输类型决定：UDP/TCP 为 53，DoT/DoQ 为 853，DoH/H3 为 443；DoH/H3 默认路径为 `/dns-query`。
-* `RESIN_PROXY_BYPASS`：不走代理节点的目标规则，默认空。用分号、逗号或换行分隔；命中规则的 HTTP 正向代理、SOCKS5 正向代理与反向代理请求会由 Resin 本机直连目标。支持精确主机、`*`/`?` 通配符、CIDR 网段与 `<local>`（无点号本地域名），例如 `localhost;127.*;10.*;172.16.0.0/12;192.168.*;<local>`。
+* `RESIN_PROXY_BYPASS`：自动分配平台的本机直连目标规则，默认空。用分号、逗号或换行分隔。命中规则的 HTTP 正向代理、SOCKS5 正向代理与反向代理请求会由 Resin 本机直连目标。支持精确主机、`*`/`?` 通配符、CIDR 网段与 `<local>`（无点号本地域名），例如 `localhost;127.*;10.*;172.16.0.0/12;192.168.*;<local>`。
 
 日志相关配置：
 * `RESIN_REQUEST_LOG_QUEUE_SIZE`：日志写入队列大小。至少是 RESIN_REQUEST_LOG_QUEUE_FLUSH_BATCH_SIZE 的两倍。默认 8192。

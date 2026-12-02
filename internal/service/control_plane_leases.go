@@ -6,6 +6,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/routing"
 )
 
@@ -15,13 +16,14 @@ import (
 
 // LeaseResponse is the API response for a lease.
 type LeaseResponse struct {
-	PlatformID   string `json:"platform_id"`
-	Account      string `json:"account"`
-	NodeHash     string `json:"node_hash"`
-	NodeTag      string `json:"node_tag"`
-	EgressIP     string `json:"egress_ip"`
-	Expiry       string `json:"expiry"`
-	LastAccessed string `json:"last_accessed"`
+	PlatformID   string     `json:"platform_id"`
+	Account      string     `json:"account"`
+	NodeHash     string     `json:"node_hash"`
+	NodeTag      string     `json:"node_tag"`
+	EgressIP     string     `json:"egress_ip"`
+	Expiry       string     `json:"expiry"`
+	LastAccessed string     `json:"last_accessed"`
+	Hops         []LeaseHop `json:"hops,omitempty"`
 }
 
 func leaseToResponse(lease model.Lease, nodeTag string) LeaseResponse {
@@ -31,9 +33,16 @@ func leaseToResponse(lease model.Lease, nodeTag string) LeaseResponse {
 		NodeHash:     lease.NodeHash,
 		NodeTag:      nodeTag,
 		EgressIP:     lease.EgressIP,
-		Expiry:       time.Unix(0, lease.ExpiryNs).UTC().Format(time.RFC3339Nano),
+		Expiry:       formatLeaseExpiry(lease.ExpiryNs),
 		LastAccessed: time.Unix(0, lease.LastAccessedNs).UTC().Format(time.RFC3339Nano),
 	}
+}
+
+func formatLeaseExpiry(ns int64) string {
+	if ns == 0 {
+		return ""
+	}
+	return time.Unix(0, ns).UTC().Format(time.RFC3339Nano)
 }
 
 func (s *ControlPlaneService) resolveLeaseNodeTag(hash node.Hash) string {
@@ -51,12 +60,16 @@ func (s *ControlPlaneService) resolveLeaseNodeTagFromHex(hashHex string) string 
 	return s.resolveLeaseNodeTag(hash)
 }
 
-// ListLeases returns all leases for a platform.
+// ListLeases returns all leases for a platform, or manual accounts on manual platforms.
 func (s *ControlPlaneService) ListLeases(platformID string) ([]LeaseResponse, error) {
-	if _, ok := s.Pool.GetPlatform(platformID); !ok {
+	p, ok := s.Pool.GetPlatform(platformID)
+	if !ok {
 		return nil, notFound("platform not found")
 	}
-	var result []LeaseResponse
+	if p.AllocationPolicy == platform.AllocationPolicyManual {
+		return s.listManualLeases(platformID), nil
+	}
+	result := []LeaseResponse{}
 	s.Router.RangeLeases(platformID, func(account string, lease routing.Lease) bool {
 		result = append(result, leaseToResponse(model.Lease{
 			PlatformID:     platformID,
@@ -68,16 +81,17 @@ func (s *ControlPlaneService) ListLeases(platformID string) ([]LeaseResponse, er
 		}, s.resolveLeaseNodeTag(lease.NodeHash)))
 		return true
 	})
-	if result == nil {
-		result = []LeaseResponse{}
-	}
 	return result, nil
 }
 
 // GetLease returns a single lease.
 func (s *ControlPlaneService) GetLease(platformID, account string) (*LeaseResponse, error) {
-	if _, ok := s.Pool.GetPlatform(platformID); !ok {
+	p, ok := s.Pool.GetPlatform(platformID)
+	if !ok {
 		return nil, notFound("platform not found")
+	}
+	if p.AllocationPolicy == platform.AllocationPolicyManual {
+		return s.getManualLease(platformID, account)
 	}
 	ml := s.Router.ReadLease(model.LeaseKey{PlatformID: platformID, Account: account})
 	if ml == nil {
@@ -109,13 +123,16 @@ func (s *ControlPlaneService) InheritLeaseByPlatformName(platformName, parentAcc
 	if !ok || plat == nil {
 		return notFound("platform not found")
 	}
+	if plat.AllocationPolicy == platform.AllocationPolicyManual {
+		return conflict("manual leases can only be assigned by an administrator")
+	}
 
 	parentLease := s.Router.ReadLease(model.LeaseKey{
 		PlatformID: plat.ID,
 		Account:    parentAccount,
 	})
 	nowNs := time.Now().UnixNano()
-	if parentLease == nil || parentLease.ExpiryNs < nowNs {
+	if parentLease == nil || model.LeaseExpired(parentLease.ExpiryNs, nowNs) {
 		return notFound("parent lease not found")
 	}
 
@@ -128,10 +145,14 @@ func (s *ControlPlaneService) InheritLeaseByPlatformName(platformName, parentAcc
 	return nil
 }
 
-// DeleteLease removes a single lease.
+// DeleteLease removes a single lease or pending manual account.
 func (s *ControlPlaneService) DeleteLease(platformID, account string) error {
-	if _, ok := s.Pool.GetPlatform(platformID); !ok {
+	p, ok := s.Pool.GetPlatform(platformID)
+	if !ok {
 		return notFound("platform not found")
+	}
+	if p.AllocationPolicy == platform.AllocationPolicyManual {
+		return s.deleteManualLease(platformID, account)
 	}
 	if !s.Router.DeleteLease(platformID, account) {
 		return notFound("lease not found")
@@ -141,8 +162,12 @@ func (s *ControlPlaneService) DeleteLease(platformID, account string) error {
 
 // DeleteAllLeases removes all leases for a platform.
 func (s *ControlPlaneService) DeleteAllLeases(platformID string) error {
-	if _, ok := s.Pool.GetPlatform(platformID); !ok {
+	p, ok := s.Pool.GetPlatform(platformID)
+	if !ok {
 		return notFound("platform not found")
+	}
+	if p.AllocationPolicy == platform.AllocationPolicyManual {
+		return s.deleteAllManualLeases(platformID)
 	}
 	s.Router.DeleteAllLeases(platformID)
 	return nil

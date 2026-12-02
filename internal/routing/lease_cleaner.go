@@ -5,8 +5,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/scanloop"
+	"github.com/puzpuzpuz/xsync/v4"
 )
 
 // LeaseCleaner periodically sweeps for expired leases.
@@ -71,6 +73,7 @@ func (c *LeaseCleaner) sweep() {
 		return true
 	})
 	if len(states) == 0 {
+		c.router.sweepUnusedPaths()
 		return
 	}
 
@@ -101,44 +104,51 @@ func (c *LeaseCleaner) sweep() {
 		}(item.platID, item.state)
 	}
 	wg.Wait()
+	c.router.sweepUnusedPaths()
 }
 
 func (c *LeaseCleaner) sweepPlatformState(platID string, state *PlatformRoutingState, nowNs int64) {
-	// Iterate over all leases for this platform
 	state.Leases.Range(func(account string, lease Lease) bool {
-		// Check against stop signal
 		select {
 		case <-c.stopCh:
 			return false
 		default:
 		}
 
-		if lease.ExpiryNs < nowNs {
-			// Expired. Use Compute to verify and delete atomically.
+		if model.LeaseExpired(lease.ExpiryNs, nowNs) {
+			var expiredHops []node.Hash
+			var expiredEvent *LeaseEvent
 			state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
-				if !loaded {
+				if !loaded || !model.LeaseExpired(current.ExpiryNs, nowNs) {
 					return current, xsync.CancelOp
 				}
-				// Double-check expiry inside lock
-				if current.ExpiryNs < nowNs {
-					state.Leases.stats.Dec(current.EgressIP)
-
-					if c.router.onLeaseEvent != nil {
-						c.router.onLeaseEvent(LeaseEvent{
-							Type:        LeaseExpire,
-							PlatformID:  platID,
-							Account:     account,
-							NodeHash:    current.NodeHash,
-							EgressIP:    current.EgressIP,
-							CreatedAtNs: current.CreatedAtNs,
-						})
-					}
-
-					return current, xsync.DeleteOp
+				state.Leases.stats.Dec(current.EgressIP)
+				if current.IsManual() {
+					expiredHops = current.Hops
+					state.Pending.Store(account, PendingManual{
+						Hops:       current.Hops,
+						LastSeenNs: current.ExpiryNs,
+					})
 				}
-				return current, xsync.CancelOp // Renewed concurrently, don't delete
+				expiredEvent = &LeaseEvent{
+					Type:        LeaseExpire,
+					PlatformID:  platID,
+					Account:     account,
+					NodeHash:    current.NodeHash,
+					EgressIP:    current.EgressIP,
+					CreatedAtNs: current.CreatedAtNs,
+					Manual:      current.IsManual(),
+				}
+				return current, xsync.DeleteOp
 			})
+			if len(expiredHops) > 0 {
+				c.router.adjustPathRef(expiredHops, -1, false)
+			}
+			if expiredEvent != nil {
+				c.router.emitLeaseEvent(*expiredEvent)
+			}
 		}
 		return true
 	})
+	c.router.sweepManualPending(platID, state, nowNs, c.stopCh)
 }

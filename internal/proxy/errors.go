@@ -19,8 +19,9 @@ type ProxyError struct {
 
 // Predefined proxy errors aligned with DESIGN.md error specification.
 var (
-	ErrNoAvailableRelay = &ProxyError{HTTPCode: http.StatusServiceUnavailable, ResinError: "NO_AVAILABLE_RELAY", Message: "No healthy compatible chain relay"}
-	ErrAuthRequired     = &ProxyError{
+	ErrAssignmentRequired = &ProxyError{HTTPCode: http.StatusForbidden, ResinError: "ASSIGNMENT_REQUIRED", Message: "This account requires a manual node assignment"}
+	ErrNoAvailableRelay   = &ProxyError{HTTPCode: http.StatusServiceUnavailable, ResinError: "NO_AVAILABLE_RELAY", Message: "No healthy compatible chain relay"}
+	ErrAuthRequired       = &ProxyError{
 		HTTPCode:   http.StatusProxyAuthRequired,
 		ResinError: "AUTH_REQUIRED",
 		Message:    "Proxy authentication required",
@@ -139,6 +140,9 @@ func classifyConnectError(err error) *ProxyError {
 
 // mapRouteError translates a routing-layer error into a ProxyError.
 func mapRouteError(err error) *ProxyError {
+	if errors.Is(err, routing.ErrAssignmentRequired) {
+		return ErrAssignmentRequired
+	}
 	if errors.Is(err, routing.ErrPlatformNotFound) {
 		return ErrPlatformNotFound
 	}
