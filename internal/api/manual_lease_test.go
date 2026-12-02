@@ -60,6 +60,12 @@ func TestManualLeaseControlPlane(t *testing.T) {
 		}
 	}
 	checkRow("", 0)
+	if rec := doJSONRequest(t, srv, http.MethodPost, path+"/actions/probe", nil, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("probe without admin token: %d", rec.Code)
+	}
+	if rec := doJSONRequest(t, srv, http.MethodPost, path+"/actions/probe", nil, true); rec.Code != http.StatusConflict {
+		t.Fatalf("probe unassigned manual account: got %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
 
 	input := map[string][]string{"hops": {hash.Hex()}}
 	if rec := doJSONRequest(t, srv, http.MethodPut, path, input, false); rec.Code != http.StatusUnauthorized {

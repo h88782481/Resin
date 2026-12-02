@@ -217,6 +217,59 @@ func (r *Router) GetManualAccount(platformID, account string) (ManualAccount, bo
 	return state.Manual.Load(account)
 }
 
+// UpdateLeaseEgressIP refreshes the recorded egress IP for an active manual or automatic lease
+// when its exit hop still matches exit.
+func (r *Router) UpdateLeaseEgressIP(platformID, account string, exit node.Hash, ip netip.Addr) {
+	if r == nil || !ip.IsValid() {
+		return
+	}
+	state, ok := r.states.Load(platformID)
+	if !ok {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	var touched *LeaseEvent
+	if p, ok := r.pool.GetPlatform(platformID); ok && p.AllocationPolicy == platform.AllocationPolicyManual {
+		state.Manual.Compute(account, func(cur ManualAccount, loaded bool) (ManualAccount, xsync.ComputeOp) {
+			if !loaded || !cur.Active(nowNs) || cur.Hops[len(cur.Hops)-1] != exit || cur.EgressIP == ip {
+				return cur, xsync.CancelOp
+			}
+			state.IPLoadStats.Dec(cur.EgressIP)
+			state.IPLoadStats.Inc(ip)
+			cur.EgressIP = ip
+			touched = &LeaseEvent{
+				Type:       LeaseTouch,
+				PlatformID: platformID,
+				Account:    account,
+				NodeHash:   exit,
+				EgressIP:   ip,
+				Manual:     true,
+			}
+			return cur, xsync.UpdateOp
+		})
+	} else {
+		state.Leases.leases.Compute(account, func(cur Lease, loaded bool) (Lease, xsync.ComputeOp) {
+			if !loaded || model.LeaseExpired(cur.ExpiryNs, nowNs) || cur.NodeHash != exit || cur.EgressIP == ip {
+				return cur, xsync.CancelOp
+			}
+			state.IPLoadStats.Dec(cur.EgressIP)
+			state.IPLoadStats.Inc(ip)
+			cur.EgressIP = ip
+			touched = &LeaseEvent{
+				Type:       LeaseTouch,
+				PlatformID: platformID,
+				Account:    account,
+				NodeHash:   exit,
+				EgressIP:   ip,
+			}
+			return cur, xsync.UpdateOp
+		})
+	}
+	if touched != nil {
+		r.emitLeaseEvent(*touched)
+	}
+}
+
 func (r *Router) RangeManualAccounts(platformID string, fn func(account string, m ManualAccount) bool) {
 	state, ok := r.states.Load(platformID)
 	if !ok {

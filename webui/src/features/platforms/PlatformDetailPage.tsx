@@ -47,6 +47,7 @@ import {
 } from "./formModel";
 import { PlatformAccessPanel } from "./PlatformAccessPanel";
 import { LeaseAssignmentDialog } from "./LeaseAssignmentDialog";
+import { LeaseProbeDialog } from "./LeaseProbeDialog";
 import { PlatformMonitorPanel } from "./PlatformMonitorPanel";
 import type { PlatformLease } from "./types";
 
@@ -73,6 +74,7 @@ export function PlatformDetailPage() {
   const [leasePageSize, setLeasePageSize] = useState<number>(() => readPageSize("platform-leases", LEASE_PAGE_SIZE_OPTIONS, LEASE_PAGE_SIZE_OPTIONS[0]));
   const [leaseSearch, setLeaseSearch] = useState("");
   const [assignment, setAssignment] = useState<{ lease: PlatformLease | null } | null>(null);
+  const [probingLease, setProbingLease] = useState<PlatformLease | null>(null);
   const [debouncedLeaseSearch, setDebouncedLeaseSearch] = useState("");
   const { toasts, showToast, dismissToast } = useToast();
   const queryClient = useQueryClient();
@@ -375,6 +377,16 @@ export function PlatformDetailPage() {
         const releasing = releaseLeaseMutation.isPending && releaseLeaseMutation.variables?.account === lease.account;
         return (
           <div className="lease-row-actions" onClick={(event) => event.stopPropagation()}>
+            {lease.node_hash ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={releasing || clearLeasesMutation.isPending}
+                onClick={() => setProbingLease(lease)}
+              >
+                {t("测试")}
+              </Button>
+            ) : null}
             {manual && <Button variant="secondary" size="sm" disabled={releasing || clearLeasesMutation.isPending} onClick={() => setAssignment({ lease })}>{t("分配")}</Button>}
             <Button
               variant="ghost"
@@ -822,6 +834,14 @@ export function PlatformDetailPage() {
           platformId={platform.id}
           lease={assignment.lease}
           onClose={() => setAssignment(null)}
+        />
+      )}
+      {platform && probingLease && (
+        <LeaseProbeDialog
+          key={probingLease.account}
+          platformId={platform.id}
+          lease={probingLease}
+          onClose={() => setProbingLease(null)}
         />
       )}
     </section>

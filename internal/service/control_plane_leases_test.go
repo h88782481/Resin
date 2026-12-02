@@ -3,12 +3,18 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/outbound"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/routing"
 	"github.com/Resinat/Resin/internal/subscription"
@@ -378,3 +384,118 @@ func TestInheritLeaseByPlatformName_InvalidArguments(t *testing.T) {
 		})
 	}
 }
+
+func startLocalConnectProxy(t *testing.T) json.RawMessage {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstream, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(r.Context(), "tcp", r.Host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		downstream, buffered, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer downstream.Close()
+		_, _ = io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		done := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(upstream, buffered)
+			_ = upstream.Close()
+			close(done)
+		}()
+		_, _ = io.Copy(downstream, upstream)
+		_ = downstream.Close()
+		<-done
+	}))
+	t.Cleanup(srv.Close)
+	host, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	raw, _ := json.Marshal(map[string]any{"type": "http", "server": host, "server_port": port})
+	return raw
+}
+
+func TestProbeLeaseMultiHopRefreshesExitEgressIP(t *testing.T) {
+	cp, _ := newLeaseInheritanceTestService()
+	builder, err := outbound.NewSingboxBuilderWithConfig(outbound.SingboxBuilderConfig{
+		DNSUpstreams: []string{"udp://127.0.0.1:53"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.Close()
+	cp.OutboundMgr = outbound.NewOutboundManager(cp.Pool, builder)
+	defer cp.OutboundMgr.Close()
+
+	manualPlat := platform.NewPlatform("plat-manual", "ManualPlat", nil, nil)
+	manualPlat.AllocationPolicy = platform.AllocationPolicyManual
+	manualPlat.StickyTTLNs = 0
+	cp.Pool.RegisterPlatform(manualPlat)
+
+	sub := subscription.NewSubscription("sub-1", "sub", "https://example.com", true, false)
+	cp.SubMgr.Register(sub)
+
+	raw1 := startLocalConnectProxy(t)
+	raw2 := startLocalConnectProxy(t)
+	h1 := node.HashFromRawOptions(raw1)
+	h2 := node.HashFromRawOptions(raw2)
+
+	addReadyNode := func(h node.Hash, raw json.RawMessage, tag string, initialIP string) {
+		sub.ManagedNodes().StoreNode(h, subscription.ManagedNode{Tags: []string{tag}})
+		cp.Pool.AddNodeFromSub(h, raw, sub.ID)
+		cp.OutboundMgr.EnsureNodeOutbound(h)
+		entry, _ := cp.Pool.GetEntry(h)
+		ip := netip.MustParseAddr(initialIP)
+		okTrue := true
+		lat := 5 * time.Millisecond
+		cp.Pool.ApplyFeedback(h, entry.RoutingVersion(), node.Feedback{
+			Result:  &okTrue,
+			Egress:  true,
+			IP:      &ip,
+			Target:  "cloudflare.com",
+			Latency: &lat,
+		})
+	}
+	addReadyNode(h1, raw1, "hk-relay", "198.51.100.1")
+	addReadyNode(h2, raw2, "jp-exit", "198.51.100.2")
+
+	if err := cp.AssignLease(manualPlat.ID, "alice", []string{h1.Hex(), h2.Hex()}); err != nil {
+		t.Fatalf("AssignLease: %v", err)
+	}
+
+	traceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ip=203.0.113.88\nloc=JP\n")
+	}))
+	defer traceSrv.Close()
+
+	probeRes, err := cp.probeLeaseAt(manualPlat.ID, "alice", traceSrv.URL)
+	if err != nil {
+		t.Fatalf("probeLeaseAt: %v", err)
+	}
+	if probeRes.EgressIP != "203.0.113.88" || probeRes.Region != "jp" {
+		t.Fatalf("unexpected probe egress: %+v", probeRes)
+	}
+	if len(probeRes.Hops) != 2 || probeRes.Hops[0].Hash != h1.Hex() || probeRes.Hops[1].Hash != h2.Hex() {
+		t.Fatalf("unexpected probe hops: %+v", probeRes.Hops)
+	}
+	if probeRes.Hops[0].LatencyMs <= 0 || probeRes.Hops[1].LatencyMs <= 0 {
+		t.Fatalf("expected positive per-hop latencies: %+v", probeRes.Hops)
+	}
+
+	// First hop IP must remain untouched while last hop and lease egress IP update to 203.0.113.88.
+	e1, _ := cp.Pool.GetEntry(h1)
+	if e1.GetEgressIP().String() != "198.51.100.1" {
+		t.Fatalf("hop 1 egress IP was overwritten: %s", e1.GetEgressIP())
+	}
+	leaseAfter, err := cp.GetLease(manualPlat.ID, "alice")
+	if err != nil || leaseAfter.EgressIP != "203.0.113.88" {
+		t.Fatalf("lease egress IP was not updated to last hop IP: %+v, err=%v", leaseAfter, err)
+	}
+	load := cp.Router.SnapshotIPLoad(manualPlat.ID)
+	if load[netip.MustParseAddr("203.0.113.88")] != 1 || load[netip.MustParseAddr("198.51.100.2")] != 0 {
+		t.Fatalf("IP load stats not updated after probe: %+v", load)
+	}
+}
+

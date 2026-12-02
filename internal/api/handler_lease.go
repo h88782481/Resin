@@ -163,6 +163,27 @@ func HandleAssignLease(cp *service.ControlPlaneService) http.HandlerFunc {
 	}
 }
 
+// HandleProbeLease returns a handler for POST /api/v1/platforms/{id}/leases/{account}/actions/probe.
+func HandleProbeLease(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		platformID, ok := requireUUIDPathParam(w, r, "id", "platform_id")
+		if !ok {
+			return
+		}
+		account, err := validateAccountPath(r)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		result, err := cp.ProbeLease(platformID, account)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, result)
+	}
+}
+
 // HandleDeleteLease returns a handler for DELETE /api/v1/platforms/{id}/leases/{account}.
 func HandleDeleteLease(cp *service.ControlPlaneService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

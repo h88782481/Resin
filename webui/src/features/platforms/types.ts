@@ -59,6 +59,19 @@ export type PlatformLease = {
   last_accessed: string;
 };
 
+export type LeaseHopProbe = {
+  hash: string;
+  tag: string;
+  latency_ms: number;
+};
+
+export type LeaseProbeResult = {
+  egress_ip: string;
+  region?: string;
+  total_latency_ms: number;
+  hops: LeaseHopProbe[];
+};
+
 export type PlatformLeaseSortBy = "account" | "expiry" | "last_accessed";
 export type SortOrder = "asc" | "desc";
 

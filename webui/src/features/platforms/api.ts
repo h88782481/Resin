@@ -1,5 +1,6 @@
 import { apiRequest } from "../../lib/api-client";
 import type {
+  LeaseProbeResult,
   ListPlatformLeasesInput,
   PageResponse,
   Platform,
@@ -168,6 +169,12 @@ export function assignPlatformLease(id: string, account: string, hops: string[])
   return apiRequest<void>(`${basePath}/${id}/leases/${encodeURIComponent(account)}`, {
     method: "PUT",
     body: { hops },
+  });
+}
+
+export function probePlatformLease(id: string, account: string): Promise<LeaseProbeResult> {
+  return apiRequest<LeaseProbeResult>(`${basePath}/${id}/leases/${encodeURIComponent(account)}/actions/probe`, {
+    method: "POST",
   });
 }
 

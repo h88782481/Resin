@@ -784,6 +784,14 @@ Note: Once enabled, requests without authentication information are rejected ins
   "总请求": "Total requests",
   "最近错误：{{message}}": "Recent error: {{message}}",
   "配置已更新（{{count}} 项变更）": "Config updated ({{count}} changes)",
+  "测试": "Test",
+  "重新测试": "Retest",
+  "链路测试": "Chain Test",
+  "正在测试各跳延迟与出口 IP...": "Testing hop latencies and egress IP...",
+  "本机 → 第 {{n}} 跳": "Local → Hop {{n}}",
+  "第 {{from}} 跳 → 第 {{to}} 跳": "Hop {{from}} → Hop {{to}}",
+  "最后一跳出口": "Last-hop egress",
+  "总延迟": "Total",
 };
 
 export function translateDocumentTitle(locale: AppLocale): string {
