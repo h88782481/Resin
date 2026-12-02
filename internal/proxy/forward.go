@@ -75,7 +75,7 @@ func (p *ForwardProxy) outboundHTTPTransport(routed routedOutbound) (*http.Trans
 			p.transportPool = NewOutboundTransportPool(p.transportConfig)
 		}
 	})
-	return p.transportPool.Get(routed.Route.NodeHash, routed.Outbound, p.metricsSink)
+	return p.transportPool.Get(routed.transportHash, routed.Outbound, p.metricsSink)
 }
 
 func (p *ForwardProxy) directHTTPTransport() *http.Transport {
@@ -229,7 +229,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	var route routing.RouteResult
 	var hasRoute bool
 	var transport *http.Transport
-	if p.bypass != nil && p.bypass.ShouldBypass(r.Host) {
+	if shouldBypassPlatformTarget(p.bypass, p.router, platName, r.Host) {
 		transport = p.directHTTPTransport()
 	} else {
 		routed, routeErr := resolveRoutedOutbound(p.router, p.pool, platName, account, r.Host)

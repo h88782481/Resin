@@ -74,3 +74,14 @@ func hashBytes(data []byte) Hash {
 	binary.LittleEndian.PutUint64(h[8:], h128.Hi)
 	return h
 }
+
+// PathHash computes a deterministic 128-bit identity for an ordered multi-hop path.
+func PathHash(hops []Hash) Hash {
+	const prefix = "manual-path:"
+	buf := make([]byte, len(prefix)+len(hops)*len(Zero))
+	n := copy(buf, prefix)
+	for _, h := range hops {
+		n += copy(buf[n:], h[:])
+	}
+	return hashBytes(buf)
+}

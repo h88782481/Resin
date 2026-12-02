@@ -32,16 +32,26 @@ type Router struct {
 	states          *xsync.Map[string, *PlatformRoutingState]
 	authorities     func() []string
 	p2cWindow       func() time.Duration
+	manualIdleTTL   func() time.Duration
 	onLeaseEvent    LeaseEventFunc
+	onManualEvict   func(platformID, account string, nowNs int64)
+	onPathRef       func(pathHash node.Hash, delta int, immediate bool)
+	onSweepPaths    func()
 	nodeTagResolver func(node.Hash) string
 }
 
 type RouterConfig struct {
-	Pool        PoolAccessor
-	Authorities func() []string
-	P2CWindow   func() time.Duration
+	Pool          PoolAccessor
+	Authorities   func() []string
+	P2CWindow     func() time.Duration
+	ManualIdleTTL func() time.Duration
 	// OnLeaseEvent is called synchronously; handlers must stay lightweight.
-	OnLeaseEvent LeaseEventFunc
+	OnLeaseEvent  LeaseEventFunc
+	OnManualEvict func(platformID, account string, nowNs int64)
+	// OnPathRef tracks active manual path reference counts (+1 on activate, -1 on release/expire).
+	OnPathRef func(pathHash node.Hash, delta int, immediate bool)
+	// OnSweepPaths closes unreferenced cached paths during background maintenance sweeps.
+	OnSweepPaths func()
 	// NodeTagResolver resolves a node hash to its display tag ("<Sub>/<Tag>").
 	// If nil, NodeTag will be empty.
 	NodeTagResolver func(node.Hash) string
@@ -53,7 +63,11 @@ func NewRouter(cfg RouterConfig) *Router {
 		states:          xsync.NewMap[string, *PlatformRoutingState](),
 		authorities:     cfg.Authorities,
 		p2cWindow:       cfg.P2CWindow,
+		manualIdleTTL:   cfg.ManualIdleTTL,
 		onLeaseEvent:    cfg.OnLeaseEvent,
+		onManualEvict:   cfg.OnManualEvict,
+		onPathRef:       cfg.OnPathRef,
+		onSweepPaths:    cfg.OnSweepPaths,
 		nodeTagResolver: cfg.NodeTagResolver,
 	}
 }
@@ -66,7 +80,8 @@ type RouteResult struct {
 	NodeTag      string // display tag: "<Subscription>/<Tag>" (DESIGN.md §601)
 	LeaseCreated bool
 	NodeVersion  uint64
-	ChainProxy   bool // snapshot of the actual outbound mode selected for this request
+	ChainProxy   bool        // snapshot of the actual outbound mode selected for this request
+	Hops         []node.Hash // non-empty when routing through an ordered manual path
 }
 
 const livePickAttempts = 2 // first pick + one retry
@@ -88,7 +103,9 @@ func (r *Router) RouteRequest(platName, account, target string) (RouteResult, er
 	targetDomain := netutil.ExtractDomain(target)
 	state := r.ensurePlatformState(plat.ID)
 	var result RouteResult
-	if account == "" {
+	if plat.AllocationPolicy == platform.AllocationPolicyManual {
+		result, err = r.routeManual(plat, state, account)
+	} else if account == "" {
 		result, err = r.routeRandom(plat, state, targetDomain)
 	} else {
 		result, err = r.routeSticky(plat, state, account, targetDomain, time.Now())
@@ -339,16 +356,11 @@ func (r *Router) createLease(
 	if err != nil {
 		return Lease{}, RouteResult{}, err
 	}
-	ttl := plat.StickyTTLNs
-	if ttl <= 0 {
-		ttl = int64(24 * time.Hour) // Default safeguard
-	}
-
 	lease := Lease{
 		NodeHash:       h,
 		EgressIP:       entry.GetEgressIP(),
 		CreatedAtNs:    nowNs,
-		ExpiryNs:       now.Add(time.Duration(ttl)).UnixNano(),
+		ExpiryNs:       LeaseExpiry(now, plat.StickyTTLNs),
 		LastAccessedNs: nowNs,
 	}
 	return lease, RouteResult{
@@ -495,7 +507,7 @@ func (r *Router) ReadLease(key model.LeaseKey) *model.Lease {
 		return nil
 	}
 	lease, ok := state.Leases.GetLease(key.Account)
-	if !ok {
+	if !ok || lease.IsManual() {
 		return nil
 	}
 	return &model.Lease{
@@ -572,6 +584,9 @@ func (r *Router) SnapshotIPLoad(platformID string) map[netip.Addr]int64 {
 // RestoreLeases restores leases from persistence during bootstrap.
 func (r *Router) RestoreLeases(leases []model.Lease) {
 	for _, ml := range leases {
+		if p, ok := r.pool.GetPlatform(ml.PlatformID); ok && p.AllocationPolicy == platform.AllocationPolicyManual {
+			continue
+		}
 		h, err := node.ParseHex(ml.NodeHash)
 		if err != nil {
 			continue
@@ -619,6 +634,9 @@ func (r *Router) DeleteLease(platformID, account string) bool {
 	if !deleted {
 		return false
 	}
+	if lease.IsManual() {
+		r.adjustPathRef(lease.Hops, -1, true)
+	}
 	r.emitLeaseEvent(LeaseEvent{
 		Type:        LeaseRemove,
 		PlatformID:  platformID,
@@ -626,6 +644,7 @@ func (r *Router) DeleteLease(platformID, account string) bool {
 		NodeHash:    lease.NodeHash,
 		EgressIP:    lease.EgressIP,
 		CreatedAtNs: lease.CreatedAtNs,
+		Manual:      lease.IsManual(),
 	})
 	return true
 }
@@ -641,6 +660,9 @@ func (r *Router) DeleteAllLeases(platformID string) int {
 	state.Leases.Range(func(account string, _ Lease) bool {
 		removed, deleted := state.Leases.DeleteLease(account)
 		if deleted {
+			if removed.IsManual() {
+				r.adjustPathRef(removed.Hops, -1, true)
+			}
 			r.emitLeaseEvent(LeaseEvent{
 				Type:        LeaseRemove,
 				PlatformID:  platformID,
@@ -648,6 +670,7 @@ func (r *Router) DeleteAllLeases(platformID string) int {
 				NodeHash:    removed.NodeHash,
 				EgressIP:    removed.EgressIP,
 				CreatedAtNs: removed.CreatedAtNs,
+				Manual:      removed.IsManual(),
 			})
 			count++
 		}

@@ -71,7 +71,7 @@ export function platformToFormValues(platform: Platform): PlatformFormValues {
 
   return {
     name: platform.name,
-    sticky_ttl: platform.sticky_ttl,
+    sticky_ttl: platform.sticky_ttl === "0s" ? "0" : platform.sticky_ttl,
     regex_filters_text: regexFilters.join("\n"),
     region_filters_text: regionFilters.join("\n"),
     reverse_proxy_miss_action: platform.reverse_proxy_miss_action,
@@ -105,6 +105,6 @@ export function toPlatformCreateInput(values: PlatformFormValues): PlatformCreat
 export function toPlatformUpdateInput(values: PlatformFormValues): PlatformUpdateInput {
   return {
     ...toPlatformPayloadBase(values),
-    sticky_ttl: values.sticky_ttl?.trim() || "",
+    sticky_ttl: values.sticky_ttl?.trim() ?? "",
   };
 }

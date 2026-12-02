@@ -216,16 +216,17 @@ func validatePlatformAllocationPolicy(raw string) *ServiceError {
 		return nil
 	}
 	return invalidArg(fmt.Sprintf(
-		"allocation_policy: must be %s, %s, or %s",
+		"allocation_policy: must be %s, %s, %s, or %s",
 		platform.AllocationPolicyBalanced,
 		platform.AllocationPolicyPreferLowLatency,
 		platform.AllocationPolicyPreferIdleIP,
+		platform.AllocationPolicyManual,
 	))
 }
 
 func setPlatformStickyTTL(cfg *platformConfig, d time.Duration) *ServiceError {
-	if d <= 0 {
-		return invalidArg("sticky_ttl: must be > 0")
+	if d < 0 {
+		return invalidArg("sticky_ttl: must be >= 0")
 	}
 	cfg.StickyTTLNs = int64(d)
 	return nil
@@ -355,7 +356,7 @@ func (s *ControlPlaneService) CreatePlatform(req CreatePlatformRequest) (*Platfo
 
 	// Apply defaults from env and overlay request fields.
 	cfg := s.defaultPlatformConfig(name)
-	if req.StickyTTL != nil {
+	if req.StickyTTL != nil && strings.TrimSpace(*req.StickyTTL) != "" {
 		d, err := time.ParseDuration(*req.StickyTTL)
 		if err != nil {
 			return nil, invalidArg("sticky_ttl: " + err.Error())
@@ -454,11 +455,19 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 		}
 	}
 
-	if d, ok, err := patch.optionalDurationString("sticky_ttl"); err != nil {
+	if rawTTL, ok, err := patch.optionalString("sticky_ttl"); err != nil {
 		return nil, err
 	} else if ok {
-		if err := setPlatformStickyTTL(&cfg, d); err != nil {
-			return nil, err
+		if strings.TrimSpace(rawTTL) == "" {
+			cfg.StickyTTLNs = int64(s.EnvCfg.DefaultPlatformStickyTTL)
+		} else {
+			d, parseErr := time.ParseDuration(rawTTL)
+			if parseErr != nil {
+				return nil, invalidArg("sticky_ttl: " + parseErr.Error())
+			}
+			if err := setPlatformStickyTTL(&cfg, d); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -517,9 +526,8 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 		return nil, svcErr
 	}
 
-	// Replace in topology pool.
-	if err := s.Pool.ReplacePlatform(plat); err != nil {
-		return nil, internal("replace platform in pool", err)
+	if err := s.replacePlatform(plat); err != nil {
+		return nil, err
 	}
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
@@ -538,7 +546,11 @@ func (s *ControlPlaneService) DeletePlatform(id string) error {
 		}
 		return internal("delete platform", err)
 	}
+	if err := s.Engine.ClearManualAssignments(id); err != nil {
+		return internal("clear manual assignments", err)
+	}
 	s.Pool.UnregisterPlatform(id)
+	s.Router.ResetPlatformState(id)
 	return nil
 }
 
@@ -558,12 +570,37 @@ func (s *ControlPlaneService) ResetPlatformToDefault(id string) (*PlatformRespon
 		return nil, svcErr
 	}
 
-	if err := s.Pool.ReplacePlatform(plat); err != nil {
-		return nil, internal("replace platform in pool", err)
+	if err := s.replacePlatform(plat); err != nil {
+		return nil, err
 	}
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
 	return &r, nil
+}
+
+func (s *ControlPlaneService) replacePlatform(next *platform.Platform) error {
+	previous, ok := s.Pool.GetPlatform(next.ID)
+	if !ok {
+		return notFound("platform not found")
+	}
+	wasManual := previous.AllocationPolicy == platform.AllocationPolicyManual
+	nowManual := next.AllocationPolicy == platform.AllocationPolicyManual
+	if err := s.Pool.ReplacePlatform(next); err != nil {
+		return internal("replace platform in pool", err)
+	}
+	if wasManual != nowManual {
+		if wasManual {
+			if s.Engine != nil {
+				if err := s.Engine.ClearManualAssignments(next.ID); err != nil {
+					return internal("clear manual assignments", err)
+				}
+			}
+			s.Router.ClearManualAccounts(next.ID)
+		} else {
+			s.Router.DeleteAllLeases(next.ID)
+		}
+	}
+	return nil
 }
 
 // RebuildPlatformView triggers a full rebuild of the platform's routable view.

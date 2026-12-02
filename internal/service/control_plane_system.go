@@ -12,6 +12,7 @@ import (
 	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/geoip"
 	"github.com/Resinat/Resin/internal/netutil"
+	"github.com/Resinat/Resin/internal/outbound"
 	"github.com/Resinat/Resin/internal/probe"
 	"github.com/Resinat/Resin/internal/proxy"
 	"github.com/Resinat/Resin/internal/routing"
@@ -55,6 +56,7 @@ type ControlPlaneService struct {
 	SubMgr          *topology.SubscriptionManager
 	Scheduler       *topology.SubscriptionScheduler
 	Router          *routing.Router
+	OutboundMgr     *outbound.OutboundManager
 	GeoIP           *geoip.Service
 	ProbeMgr        *probe.ProbeManager
 	MatcherRuntime  *proxy.AccountMatcherRuntime

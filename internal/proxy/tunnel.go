@@ -75,7 +75,7 @@ func prepareConnectTunnel(
 	account string,
 	target string,
 ) tunnelPrepareResult {
-	if deps.bypass != nil && deps.bypass.ShouldBypass(target) {
+	if shouldBypassPlatformTarget(deps.bypass, deps.router, platformName, target) {
 		return prepareDirectConnectTunnel(ctx, deps, target)
 	}
 

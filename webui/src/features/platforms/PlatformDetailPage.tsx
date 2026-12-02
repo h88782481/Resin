@@ -46,6 +46,8 @@ import {
   type PlatformFormValues,
 } from "./formModel";
 import { PlatformAccessPanel } from "./PlatformAccessPanel";
+import { LeaseAssignmentDialog } from "./LeaseAssignmentDialog";
+import { LeaseProbeDialog } from "./LeaseProbeDialog";
 import { PlatformMonitorPanel } from "./PlatformMonitorPanel";
 import type { PlatformLease } from "./types";
 
@@ -71,6 +73,8 @@ export function PlatformDetailPage() {
   const [leasePage, setLeasePage] = useState(0);
   const [leasePageSize, setLeasePageSize] = useState<number>(() => readPageSize("platform-leases", LEASE_PAGE_SIZE_OPTIONS, LEASE_PAGE_SIZE_OPTIONS[0]));
   const [leaseSearch, setLeaseSearch] = useState("");
+  const [assignment, setAssignment] = useState<{ lease: PlatformLease | null } | null>(null);
+  const [probingLease, setProbingLease] = useState<PlatformLease | null>(null);
   const [debouncedLeaseSearch, setDebouncedLeaseSearch] = useState("");
   const { toasts, showToast, dismissToast } = useToast();
   const queryClient = useQueryClient();
@@ -91,6 +95,7 @@ export function PlatformDetailPage() {
   });
 
   const platform = platformQuery.data ?? null;
+  const manual = platform?.id === platformId && platform.allocation_policy === "MANUAL";
 
   const leaseQuery = useQuery({
     queryKey: ["platform-leases", platform?.id, leasePage, leasePageSize, debouncedLeaseSearch],
@@ -140,6 +145,7 @@ export function PlatformDetailPage() {
     setLeasePage(0);
     setLeaseSearch("");
     setDebouncedLeaseSearch("");
+    setAssignment(null);
   }, [platformId]);
 
   useEffect(() => {
@@ -178,6 +184,7 @@ export function PlatformDetailPage() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["platforms"] }),
       queryClient.invalidateQueries({ queryKey: ["platform", id] }),
+      queryClient.invalidateQueries({ queryKey: ["platform-leases", id] }),
     ]);
   };
 
@@ -334,9 +341,14 @@ export function PlatformDetailPage() {
       header: t("节点"),
       cell: ({ row }) => {
         const lease = row.original;
+        if (manual && !lease.node_hash) return t("待分配");
+        const multiHop = Boolean(lease.hops && lease.hops.length > 1);
+        const label = multiHop
+          ? lease.hops!.map((hop) => hop.tag || hop.hash).join(" → ")
+          : lease.node_tag || "-";
         return (
-          <span className="lease-node-cell" title={lease.node_tag || lease.node_hash}>
-            <strong>{lease.node_tag || "-"}</strong>
+          <span className="lease-node-cell" title={multiHop ? label : lease.node_tag || lease.node_hash}>
+            <strong>{label}</strong>
             <small>{lease.node_hash || "-"}</small>
           </span>
         );
@@ -350,7 +362,7 @@ export function PlatformDetailPage() {
     {
       accessorKey: "expiry",
       header: t("过期时间"),
-      cell: ({ row }) => formatDateTime(row.original.expiry),
+      cell: ({ row: { original } }) => original.node_hash && !original.expiry ? t("永久有效") : formatDateTime(original.expiry),
     },
     {
       accessorKey: "last_accessed",
@@ -365,6 +377,17 @@ export function PlatformDetailPage() {
         const releasing = releaseLeaseMutation.isPending && releaseLeaseMutation.variables?.account === lease.account;
         return (
           <div className="lease-row-actions" onClick={(event) => event.stopPropagation()}>
+            {lease.node_hash ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={releasing || clearLeasesMutation.isPending}
+                onClick={() => setProbingLease(lease)}
+              >
+                {t("测试")}
+              </Button>
+            ) : null}
+            {manual && <Button variant="secondary" size="sm" disabled={releasing || clearLeasesMutation.isPending} onClick={() => setAssignment({ lease })}>{t("分配")}</Button>}
             <Button
               variant="ghost"
               size="sm"
@@ -382,7 +405,7 @@ export function PlatformDetailPage() {
     },
   ];
 
-  const stickyTTL = platform ? formatGoDuration(platform.sticky_ttl, t("默认")) : t("默认");
+  const stickyTTL = platform?.sticky_ttl === "0s" ? t("永久有效") : formatGoDuration(platform?.sticky_ttl ?? "", t("默认"));
   const regionCount = platform?.region_filters.length ?? 0;
   const regexCount = platform?.regex_filters.length ?? 0;
   const deleteDisabled = !platform || platform.id === ZERO_UUID || deleteMutation.isPending;
@@ -553,7 +576,7 @@ export function PlatformDetailPage() {
                     </label>
                     <Input
                       id="detail-edit-sticky"
-                      placeholder={t("例如 168h")}
+                      placeholder={t("例如 168h，填 0 表示永久有效")}
                       invalid={Boolean(editForm.formState.errors.sticky_ttl)}
                       {...editForm.register("sticky_ttl")}
                     />
@@ -705,7 +728,7 @@ export function PlatformDetailPage() {
                     <div className="platform-op-item">
                       <div className="platform-op-copy">
                         <h5>{t("清除所有租约")}</h5>
-                        <p className="platform-op-hint">{t("立即清除当前平台的全部租约，下次请求将重新分配出口。")}</p>
+                        <p className="platform-op-hint">{t(manual ? "清除后，账号下次请求须等待手动分配。" : "立即清除当前平台的全部租约，下次请求将重新分配出口。")}</p>
                       </div>
                       <Button variant="danger" onClick={() => void handleClearAllLeases()} disabled={clearLeasesMutation.isPending}>
                         {clearLeasesMutation.isPending ? t("清除中...") : t("清除所有租约")}
@@ -728,7 +751,7 @@ export function PlatformDetailPage() {
                   <div className="platform-drawer-section-head platform-lease-head">
                     <div className="platform-lease-heading">
                       <h4>{t("租约管理")}</h4>
-                      <p>{t("查看当前平台的租约绑定，并按账号释放单个租约。")}</p>
+                      <p>{t(manual ? "新账号与已到期的账号须分配节点后才能连接。" : "查看当前平台的租约绑定，并按账号释放单个租约。")}</p>
                     </div>
                     <div className="platform-lease-toolbar">
                       <label className="search-box platform-lease-search" htmlFor="platform-lease-search">
@@ -742,6 +765,15 @@ export function PlatformDetailPage() {
                           onChange={(event) => setLeaseSearch(event.target.value)}
                         />
                       </label>
+                      {manual ? (
+                        <Button
+                          size="sm"
+                          onClick={() => setAssignment({ lease: null })}
+                          disabled={clearLeasesMutation.isPending}
+                        >
+                          {t("分配账号")}
+                        </Button>
+                      ) : null}
                       <Button
                         variant="secondary"
                         size="sm"
@@ -796,6 +828,22 @@ export function PlatformDetailPage() {
           </Card>
         </>
       ) : null}
+      {manual && platform && assignment && (
+        <LeaseAssignmentDialog
+          key={assignment.lease?.account ?? "__new__"}
+          platformId={platform.id}
+          lease={assignment.lease}
+          onClose={() => setAssignment(null)}
+        />
+      )}
+      {platform && probingLease && (
+        <LeaseProbeDialog
+          key={probingLease.account}
+          platformId={platform.id}
+          lease={probingLease}
+          onClose={() => setProbingLease(null)}
+        />
+      )}
     </section>
   );
 }

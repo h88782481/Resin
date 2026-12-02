@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Resinat/Resin/internal/routing"
 )
 
 // TargetBypassMatcher decides whether a target should skip Resin node routing
@@ -66,6 +68,10 @@ func (m *TargetBypassMatcher) ShouldBypass(target string) bool {
 		}
 	}
 	return false
+}
+
+func shouldBypassPlatformTarget(m *TargetBypassMatcher, r *routing.Router, platformName, target string) bool {
+	return m != nil && m.ShouldBypass(target) && !r.IsManualPlatform(platformName)
 }
 
 func compileTargetBypassRule(raw string) (targetBypassRule, bool) {

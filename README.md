@@ -27,6 +27,7 @@ It helps shield your services from unstable underlying proxy nodes by aggregatin
 - **Massive-scale management**: Easily handles 100k+ proxy nodes with native high-concurrency performance.
 - **Smart scheduling and circuit breaking**: Fully automated **passive + active** health checks, outbound IP probing, and latency analysis to remove bad nodes precisely. Uses P2C plus domain-aware latency-weighted scoring for optimal node selection.
 - **Smart proxy chaining**: Automatically matches exit nodes with suitable relays, so you don't have to configure each proxy chain individually.
+- **Manual per-account routing**: Select **Manual assignment** on a platform, then assign one or more ordered hops under **Operations → Lease management**. New accounts wait for assignment. A lease duration of `0` means no expiration. Finite manual leases return to pending when they expire, while established tunnels may finish. Switching a platform between manual and automatic allocation clears its leases.
 - **Business-friendly sticky proxying**: Keeps the same business account bound to a stable outbound IP. If a node fails, Resin seamlessly switches to another node with the same IP.
 - **Multiple access modes**: Supports HTTP forward proxy, SOCKS5 forward proxy, and URL-based reverse proxy for different clients and integration styles.
 - **Multiple inbound endpoints**: Add hot-reloaded listening ports in the WebUI and independently control admin-console, HTTP forward, HTTP reverse, and SOCKS5 access on each port.
@@ -369,7 +370,7 @@ RESIN_PORT=2260 \
 ## 🛠️ FAQ
 
 - **Q: How do I let LAN or localhost targets skip proxy nodes?**
-  - **A**: Set `RESIN_PROXY_BYPASS` to a semicolon/comma/newline-separated rule list. Matching requests are dialed directly by Resin instead of through a proxy node. Example: `RESIN_PROXY_BYPASS="localhost;127.*;10.*;172.16.0.0/12;192.168.*;<local>"`. Supported rules include exact hosts, `*`/`?` wildcards, CIDR ranges, and `<local>` for hostnames without dots.
+  - **A**: On platforms with automatic allocation, set `RESIN_PROXY_BYPASS` to a semicolon/comma/newline-separated rule list. Resin dials matching targets directly. Manual platforms require an assigned path for every target. Example: `RESIN_PROXY_BYPASS="localhost;127.*;10.*;172.16.0.0/12;192.168.*;<local>"`. Supported rules include exact hosts, `*`/`?` wildcards, CIDR ranges, and `<local>` for hostnames without dots.
 - **Q: Startup fails with `RESIN_PROXY_TOKEN` undefined?**
   - **A**: Even if you do not want a proxy password, you must explicitly set it to empty: `RESIN_PROXY_TOKEN=""`. On shells that drop empty environment variables, create a `.env` file with `RESIN_PROXY_TOKEN=`.
 - **Q: Why does Resin reject `RESIN_AUTH_VERSION=LEGACY_V0`?**

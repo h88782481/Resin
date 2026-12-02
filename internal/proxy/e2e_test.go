@@ -209,6 +209,55 @@ func TestForwardProxy_E2EHTTPBypassDialsDirect(t *testing.T) {
 	}
 }
 
+func TestManualPlatformRequiresAssignmentForBypassTarget(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	manual := platform.NewConfiguredPlatform("manual-id", "manual", node.TagFilter{}, nil, 0,
+		"TREAT_AS_EMPTY", "RANDOM", "", string(platform.AllocationPolicyManual), false)
+	env.pool.RegisterPlatform(manual)
+	env.pool.RebuildPlatform(manual)
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unassigned request reached the target")
+	}))
+	defer target.Close()
+	host := target.Listener.Addr().String()
+	rules := []string{host}
+	fp := NewForwardProxy(ForwardProxyConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, ProxyBypassRules: rules})
+	rp := NewReverseProxy(ReverseProxyConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, PlatformLookup: env.pool, ProxyBypassRules: rules})
+	for _, tc := range []struct {
+		handler http.Handler
+		method, url string
+	}{
+		{fp, http.MethodGet, target.URL},
+		{fp, http.MethodConnect, host},
+		{rp, http.MethodGet, "/tok/manual.acct/http/" + host},
+	} {
+		req := httptest.NewRequest(tc.method, tc.url, nil)
+		req.Header.Set("Proxy-Authorization", basicAuth("manual.acct", "tok"))
+		w := httptest.NewRecorder()
+		tc.handler.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || w.Header().Get("X-Resin-Error") != "ASSIGNMENT_REQUIRED" {
+			t.Fatalf("%s %s: %d %s", tc.method, tc.url, w.Code, w.Body.String())
+		}
+	}
+
+	emitter := newMockEventEmitter()
+	inbound := NewSocks5Inbound(Socks5InboundConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, Events: emitter, ProxyBypassRules: rules})
+	conn, reader, done := startSocks5Session(t, inbound)
+	defer conn.Close()
+	writeAll(t, conn, []byte{socks5Version, 1, socks5MethodUserPass})
+	readExactly(t, reader, 2)
+	writeAll(t, conn, socks5UserPassPacket("manual.acct", "tok"))
+	readExactly(t, reader, 2)
+	writeAll(t, conn, socks5ConnectIPv4Packet(host))
+	if reply := readExactly(t, reader, 10); reply[1] != socks5ReplyGeneralFailure {
+		t.Fatalf("unassigned SOCKS5 reply: %v", reply)
+	}
+	<-done
+	if event := <-emitter.logCh; event.ResinError != "ASSIGNMENT_REQUIRED" {
+		t.Fatalf("SOCKS5 route error: %s", event.ResinError)
+	}
+}
+
 func TestForwardProxy_E2EHTTPDialTimeout_ZeroEgress(t *testing.T) {
 	env := newProxyE2EEnv(t)
 	emitter := newMockEventEmitter()

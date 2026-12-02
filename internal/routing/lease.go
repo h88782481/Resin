@@ -6,17 +6,24 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 )
 
-// Lease represents a sticky routing lease.
-// It is a value type to avoid pointer aliasing races.
+// Lease represents a sticky or manual routing lease.
+// It is a value type to avoid pointer aliasing races; Hops is immutable once published.
 type Lease struct {
 	NodeHash       node.Hash
+	Hops           []node.Hash
 	EgressIP       netip.Addr
 	CreatedAtNs    int64
 	ExpiryNs       int64
 	LastAccessedNs int64
+}
+
+// IsManual reports whether the lease was created by a manual node assignment.
+func (l Lease) IsManual() bool {
+	return len(l.Hops) > 0
 }
 
 // LeaseTable manages per-account sticky leases for a single platform.
@@ -143,5 +150,12 @@ func (s *IPLoadStats) Snapshot() map[netip.Addr]int64 {
 
 // IsExpired checks if a lease is expired relative to the given time.
 func (l Lease) IsExpired(now time.Time) bool {
-	return l.ExpiryNs < now.UnixNano()
+	return model.LeaseExpired(l.ExpiryNs, now.UnixNano())
+}
+
+func LeaseExpiry(now time.Time, ttlNs int64) int64 {
+	if ttlNs == 0 {
+		return 0
+	}
+	return now.Add(time.Duration(ttlNs)).UnixNano()
 }

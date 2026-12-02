@@ -20,9 +20,16 @@ func validateAccountPath(r *http.Request) (string, error) {
 func leaseSortKey(sortBy string, l service.LeaseResponse) string {
 	switch sortBy {
 	case "expiry":
-		return l.Expiry
+		switch {
+		case l.NodeHash == "":
+			return "0\x00" + l.Account
+		case l.Expiry == "":
+			return "2\x00" + l.Account
+		default:
+			return "1\x00" + l.Expiry + "\x00" + l.Account
+		}
 	case "last_accessed":
-		return l.LastAccessed
+		return l.LastAccessed + "\x00" + l.Account
 	default:
 		return l.Account
 	}
@@ -126,6 +133,54 @@ func HandleGetLease(cp *service.ControlPlaneService) http.HandlerFunc {
 			return
 		}
 		WriteJSON(w, http.StatusOK, lease)
+	}
+}
+
+// HandleAssignLease returns a handler for PUT /api/v1/platforms/{id}/leases/{account}.
+func HandleAssignLease(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		platformID, ok := requireUUIDPathParam(w, r, "id", "platform_id")
+		if !ok {
+			return
+		}
+		account, err := validateAccountPath(r)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		var body struct {
+			Hops []string `json:"hops"`
+		}
+		if err := DecodeBody(r, &body); err != nil {
+			writeDecodeBodyError(w, err)
+			return
+		}
+		if err := cp.AssignLease(platformID, account, body.Hops); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// HandleProbeLease returns a handler for POST /api/v1/platforms/{id}/leases/{account}/actions/probe.
+func HandleProbeLease(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		platformID, ok := requireUUIDPathParam(w, r, "id", "platform_id")
+		if !ok {
+			return
+		}
+		account, err := validateAccountPath(r)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		result, err := cp.ProbeLease(platformID, account)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, result)
 	}
 }
 
