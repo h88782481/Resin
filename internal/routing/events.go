@@ -23,6 +23,7 @@ type LeaseEvent struct {
 	NodeHash    node.Hash
 	EgressIP    netip.Addr
 	CreatedAtNs int64 // set on remove/expire for lifetime calculation
+	Manual      bool
 }
 
 // LeaseEventFunc is invoked synchronously by routing/lease maintenance code.

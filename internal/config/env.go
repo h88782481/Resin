@@ -38,6 +38,7 @@ type EnvConfig struct {
 	DefaultPlatformReverseProxyEmptyAccountBehavior string
 	DefaultPlatformReverseProxyFixedAccountHeader   string
 	DefaultPlatformAllocationPolicy                 string
+	ManualAccountIdleTTL                            time.Duration
 	ProbeTimeout                                    time.Duration
 	ResourceFetchTimeout                            time.Duration
 	NodeDNSUpstreams                                []string
@@ -119,6 +120,7 @@ func LoadEnvConfig() (*EnvConfig, error) {
 		"RESIN_DEFAULT_PLATFORM_ALLOCATION_POLICY",
 		string(platform.AllocationPolicyBalanced),
 	)
+	cfg.ManualAccountIdleTTL = envDuration("RESIN_MANUAL_ACCOUNT_IDLE_TTL", 24*time.Hour, &errs)
 	cfg.ProbeTimeout = envDuration("RESIN_PROBE_TIMEOUT", 15*time.Second, &errs)
 	cfg.ResourceFetchTimeout = envDuration("RESIN_RESOURCE_FETCH_TIMEOUT", 30*time.Second, &errs)
 	cfg.NodeDNSUpstreams = envStringSlice("RESIN_NODE_DNS_UPSTREAMS", DefaultNodeDNSUpstreams(), &errs)
@@ -201,8 +203,11 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	if _, err := cron.ParseStandard(cfg.GeoIPUpdateSchedule); err != nil {
 		errs = append(errs, fmt.Sprintf("RESIN_GEOIP_UPDATE_SCHEDULE: invalid cron expression %q: %v", cfg.GeoIPUpdateSchedule, err))
 	}
-	if cfg.DefaultPlatformStickyTTL <= 0 {
-		errs = append(errs, "RESIN_DEFAULT_PLATFORM_STICKY_TTL must be positive")
+	if cfg.DefaultPlatformStickyTTL < 0 {
+		errs = append(errs, "RESIN_DEFAULT_PLATFORM_STICKY_TTL must be non-negative")
+	}
+	if cfg.ManualAccountIdleTTL < 0 {
+		errs = append(errs, "RESIN_MANUAL_ACCOUNT_IDLE_TTL must be non-negative")
 	}
 	if _, err := platform.CompileRegexFilters(cfg.DefaultPlatformRegexFilters); err != nil {
 		errs = append(errs, fmt.Sprintf("RESIN_DEFAULT_PLATFORM_REGEX_FILTERS: %v", err))
@@ -252,11 +257,12 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	}
 	if !platform.AllocationPolicy(cfg.DefaultPlatformAllocationPolicy).IsValid() {
 		errs = append(errs, fmt.Sprintf(
-			"RESIN_DEFAULT_PLATFORM_ALLOCATION_POLICY: invalid value %q (allowed: %s, %s, %s)",
+			"RESIN_DEFAULT_PLATFORM_ALLOCATION_POLICY: invalid value %q (allowed: %s, %s, %s, %s)",
 			cfg.DefaultPlatformAllocationPolicy,
 			platform.AllocationPolicyBalanced,
 			platform.AllocationPolicyPreferLowLatency,
 			platform.AllocationPolicyPreferIdleIP,
+			platform.AllocationPolicyManual,
 		))
 	}
 	if cfg.ProbeTimeout <= 0 {

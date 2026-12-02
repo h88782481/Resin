@@ -43,7 +43,10 @@ type preMigrateHook func(db *sql.DB, driver migratedb.Driver) error
 
 // MigrateStateDB applies state.db migrations.
 func MigrateStateDB(db *sql.DB) error {
-	return migrateSQLiteDB(db, stateMigrationsPath, migrateDefaultTable, prepareLegacyStateBaseline)
+	if err := migrateSQLiteDB(db, stateMigrationsPath, migrateDefaultTable, prepareLegacyStateBaseline); err != nil {
+		return err
+	}
+	return InitDB(db, manualAssignmentsDDL)
 }
 
 // MigrateCacheDB applies cache.db migrations.

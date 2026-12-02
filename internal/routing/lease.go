@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 )
 
@@ -143,5 +144,12 @@ func (s *IPLoadStats) Snapshot() map[netip.Addr]int64 {
 
 // IsExpired checks if a lease is expired relative to the given time.
 func (l Lease) IsExpired(now time.Time) bool {
-	return l.ExpiryNs < now.UnixNano()
+	return model.LeaseExpired(l.ExpiryNs, now.UnixNano())
+}
+
+func LeaseExpiry(now time.Time, ttlNs int64) int64 {
+	if ttlNs == 0 {
+		return 0
+	}
+	return now.Add(time.Duration(ttlNs)).UnixNano()
 }

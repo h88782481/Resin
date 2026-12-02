@@ -107,10 +107,23 @@ type Lease struct {
 	LastAccessedNs int64  `json:"last_accessed_ns"`
 }
 
+// LeaseExpired treats an expiry of zero as unlimited.
+func LeaseExpired(expiryNs, nowNs int64) bool {
+	return expiryNs != 0 && expiryNs <= nowNs
+}
+
 // LeaseKey is the composite primary key for leases.
 type LeaseKey struct {
 	PlatformID string
 	Account    string
+}
+
+// ManualAssignment is administrator-owned configuration stored in state.db.
+type ManualAssignment struct {
+	LeaseKey
+	Hops        []string
+	CreatedAtNs int64
+	ExpiryNs    int64
 }
 
 // SubscriptionNode links a subscription to a node with tags.

@@ -86,7 +86,7 @@ func (p *ReverseProxy) outboundHTTPTransport(routed routedOutbound) (*http.Trans
 			p.transportPool = NewOutboundTransportPool(p.transportConfig)
 		}
 	})
-	return p.transportPool.Get(routed.Route.NodeHash, routed.Outbound, p.metricsSink)
+	return p.transportPool.Get(routed.transportHash, routed.Outbound, p.metricsSink)
 }
 
 func (p *ReverseProxy) directHTTPTransport() *http.Transport {
@@ -302,7 +302,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var transport *http.Transport
 	var nodeHashRaw = route.NodeHash
 	domain := netutil.ExtractDomain(parsed.Host)
-	if p.bypass != nil && p.bypass.ShouldBypass(parsed.Host) {
+	if p.bypass != nil && p.bypass.ShouldBypass(parsed.Host) && !p.router.IsManualPlatform(parsed.PlatformName) {
 		transport = p.directHTTPTransport()
 	} else {
 		routed, routeErr := resolveRoutedOutbound(p.router, p.pool, parsed.PlatformName, account, parsed.Host)

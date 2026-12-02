@@ -893,40 +893,32 @@ func TestAPIContract_KeywordFilteringOnListEndpoints(t *testing.T) {
 	}
 }
 
-func TestAPIContract_PlatformStickyTTLMustBePositive(t *testing.T) {
+func TestAPIContract_PlatformStickyTTL(t *testing.T) {
 	srv, _, _ := newControlPlaneTestServer(t)
-
-	createCases := []struct {
-		name      string
-		stickyTTL string
+	const base = "/api/v1/platforms"
+	patchPath := base + "/" + mustCreatePlatform(t, srv, "sticky-patch-target")
+	for _, tc := range []struct {
+		method, path, ttl string
+		status            int
 	}{
-		{name: "zero", stickyTTL: "0s"},
-		{name: "negative", stickyTTL: "-1s"},
-	}
-	for _, tc := range createCases {
-		t.Run("create_"+tc.name, func(t *testing.T) {
-			rec := doJSONRequest(t, srv, http.MethodPost, "/api/v1/platforms", map[string]any{
-				"name":       "sticky-create-" + tc.name,
-				"sticky_ttl": tc.stickyTTL,
-			}, true)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("create status: got %d, want %d, body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
-			}
+		{http.MethodPost, base, "0", http.StatusCreated},
+		{http.MethodPatch, patchPath, "0s", http.StatusOK},
+		{http.MethodPost, base, "-1s", http.StatusBadRequest},
+		{http.MethodPatch, patchPath, "-1s", http.StatusBadRequest},
+	} {
+		input := map[string]string{"sticky_ttl": tc.ttl}
+		if tc.method == http.MethodPost {
+			input["name"] = "sticky-create-" + tc.ttl
+		}
+		rec := doJSONRequest(t, srv, tc.method, tc.path, input, true)
+		if rec.Code != tc.status {
+			t.Fatalf("%s sticky_ttl=%s: got %d, want %d: %s", tc.method, tc.ttl, rec.Code, tc.status, rec.Body.String())
+		}
+		if tc.status == http.StatusBadRequest {
 			assertErrorCode(t, rec, "INVALID_ARGUMENT")
-		})
-	}
-
-	platformID := mustCreatePlatform(t, srv, "sticky-patch-target")
-	for _, tc := range createCases {
-		t.Run("patch_"+tc.name, func(t *testing.T) {
-			rec := doJSONRequest(t, srv, http.MethodPatch, "/api/v1/platforms/"+platformID, map[string]any{
-				"sticky_ttl": tc.stickyTTL,
-			}, true)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("patch status: got %d, want %d, body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
-			}
-			assertErrorCode(t, rec, "INVALID_ARGUMENT")
-		})
+		} else if got := decodeJSONMap(t, rec)["sticky_ttl"]; got != "0s" {
+			t.Fatalf("permanent sticky_ttl: got %v", got)
+		}
 	}
 }
 

@@ -75,6 +75,7 @@ const ALLOCATION_POLICY_LABELS: Record<string, string> = {
   BALANCED: "均衡",
   PREFER_LOW_LATENCY: "优先低延迟",
   PREFER_IDLE_IP: "优先空闲出口 IP",
+  MANUAL: "手动分配",
 };
 
 const MISS_ACTION_LABELS: Record<string, string> = {
@@ -824,7 +825,7 @@ export function SystemConfigPage() {
                   <div className="form-grid">
                     <div className="field-group">
                       <label className="field-label" style={{ margin: 0 }}>{t("默认粘性会话 TTL")}</label>
-                      <Input readOnly disabled value={envBaseline.default_platform_sticky_ttl} />
+                      <Input readOnly disabled value={envBaseline.default_platform_sticky_ttl === "0s" ? t("永久有效") : envBaseline.default_platform_sticky_ttl} />
                     </div>
                     <div className="field-group">
                       <label className="field-label" style={{ margin: 0 }}>{t("默认节点分配策略")}</label>

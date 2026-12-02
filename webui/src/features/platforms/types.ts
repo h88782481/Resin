@@ -1,6 +1,6 @@
 export type PlatformMissAction = "TREAT_AS_EMPTY" | "REJECT";
 export type PlatformEmptyAccountBehavior = "RANDOM" | "FIXED_HEADER" | "ACCOUNT_HEADER_RULE";
-export type PlatformAllocationPolicy = "BALANCED" | "PREFER_LOW_LATENCY" | "PREFER_IDLE_IP";
+export type PlatformAllocationPolicy = "BALANCED" | "PREFER_LOW_LATENCY" | "PREFER_IDLE_IP" | "MANUAL";
 
 export type Platform = {
   id: string;
@@ -49,6 +49,7 @@ export type PlatformUpdateInput = {
 };
 
 export type PlatformLease = {
+  hops?: { hash: string; tag: string }[];
   platform_id: string;
   account: string;
   node_hash: string;

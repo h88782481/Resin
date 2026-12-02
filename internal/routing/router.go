@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
@@ -13,6 +14,7 @@ import (
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/sagernet/sing-box/adapter"
 )
 
 var (
@@ -28,23 +30,34 @@ type PoolAccessor interface {
 
 // Router handles route selection and lease management.
 type Router struct {
-	pool            PoolAccessor
-	states          *xsync.Map[string, *PlatformRoutingState]
-	authorities     func() []string
-	p2cWindow       func() time.Duration
-	onLeaseEvent    LeaseEventFunc
-	nodeTagResolver func(node.Hash) string
+	pool             PoolAccessor
+	states           *xsync.Map[string, *PlatformRoutingState]
+	authorities      func() []string
+	p2cWindow        func() time.Duration
+	manualIdleTTL    func() time.Duration
+	onLeaseEvent     LeaseEventFunc
+	onManualEvict    func(platformID, account string, nowNs int64)
+	nodeTagResolver  func(node.Hash) string
+	resolvePath      func([]*node.NodeEntry) (adapter.Outbound, error)
+	prunePaths       func()
+	manualPathsDirty atomic.Bool
 }
 
 type RouterConfig struct {
-	Pool        PoolAccessor
-	Authorities func() []string
-	P2CWindow   func() time.Duration
+	Pool          PoolAccessor
+	Authorities   func() []string
+	P2CWindow     func() time.Duration
+	ManualIdleTTL func() time.Duration
 	// OnLeaseEvent is called synchronously; handlers must stay lightweight.
-	OnLeaseEvent LeaseEventFunc
+	OnLeaseEvent  LeaseEventFunc
+	OnManualEvict func(platformID, account string, nowNs int64)
 	// NodeTagResolver resolves a node hash to its display tag ("<Sub>/<Tag>").
 	// If nil, NodeTag will be empty.
 	NodeTagResolver func(node.Hash) string
+	// ResolvePath resolves multi-hop or private manual paths into an Outbound.
+	ResolvePath func([]*node.NodeEntry) (adapter.Outbound, error)
+	// PrunePaths closes unreferenced manual paths in background maintenance sweeps.
+	PrunePaths func()
 }
 
 func NewRouter(cfg RouterConfig) *Router {
@@ -53,8 +66,12 @@ func NewRouter(cfg RouterConfig) *Router {
 		states:          xsync.NewMap[string, *PlatformRoutingState](),
 		authorities:     cfg.Authorities,
 		p2cWindow:       cfg.P2CWindow,
+		manualIdleTTL:   cfg.ManualIdleTTL,
 		onLeaseEvent:    cfg.OnLeaseEvent,
+		onManualEvict:   cfg.OnManualEvict,
 		nodeTagResolver: cfg.NodeTagResolver,
+		resolvePath:     cfg.ResolvePath,
+		prunePaths:      cfg.PrunePaths,
 	}
 }
 
@@ -67,6 +84,7 @@ type RouteResult struct {
 	LeaseCreated bool
 	NodeVersion  uint64
 	ChainProxy   bool // snapshot of the actual outbound mode selected for this request
+	Outbound     adapter.Outbound
 }
 
 const livePickAttempts = 2 // first pick + one retry
@@ -88,7 +106,9 @@ func (r *Router) RouteRequest(platName, account, target string) (RouteResult, er
 	targetDomain := netutil.ExtractDomain(target)
 	state := r.ensurePlatformState(plat.ID)
 	var result RouteResult
-	if account == "" {
+	if plat.AllocationPolicy == platform.AllocationPolicyManual {
+		result, err = r.routeManual(plat, state, account)
+	} else if account == "" {
 		result, err = r.routeRandom(plat, state, targetDomain)
 	} else {
 		result, err = r.routeSticky(plat, state, account, targetDomain, time.Now())
@@ -339,16 +359,11 @@ func (r *Router) createLease(
 	if err != nil {
 		return Lease{}, RouteResult{}, err
 	}
-	ttl := plat.StickyTTLNs
-	if ttl <= 0 {
-		ttl = int64(24 * time.Hour) // Default safeguard
-	}
-
 	lease := Lease{
 		NodeHash:       h,
 		EgressIP:       entry.GetEgressIP(),
 		CreatedAtNs:    nowNs,
-		ExpiryNs:       now.Add(time.Duration(ttl)).UnixNano(),
+		ExpiryNs:       LeaseExpiry(now, plat.StickyTTLNs),
 		LastAccessedNs: nowNs,
 	}
 	return lease, RouteResult{
@@ -572,6 +587,9 @@ func (r *Router) SnapshotIPLoad(platformID string) map[netip.Addr]int64 {
 // RestoreLeases restores leases from persistence during bootstrap.
 func (r *Router) RestoreLeases(leases []model.Lease) {
 	for _, ml := range leases {
+		if p, ok := r.pool.GetPlatform(ml.PlatformID); ok && p.AllocationPolicy == platform.AllocationPolicyManual {
+			continue
+		}
 		h, err := node.ParseHex(ml.NodeHash)
 		if err != nil {
 			continue
@@ -604,7 +622,9 @@ func (r *Router) RangeLeases(platformID string, fn func(account string, lease Le
 	if !ok {
 		return false
 	}
-	state.Leases.Range(fn)
+	if rangeManualLeases(state, fn) {
+		state.Leases.Range(fn)
+	}
 	return true
 }
 

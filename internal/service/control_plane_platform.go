@@ -216,16 +216,17 @@ func validatePlatformAllocationPolicy(raw string) *ServiceError {
 		return nil
 	}
 	return invalidArg(fmt.Sprintf(
-		"allocation_policy: must be %s, %s, or %s",
+		"allocation_policy: must be %s, %s, %s, or %s",
 		platform.AllocationPolicyBalanced,
 		platform.AllocationPolicyPreferLowLatency,
 		platform.AllocationPolicyPreferIdleIP,
+		platform.AllocationPolicyManual,
 	))
 }
 
 func setPlatformStickyTTL(cfg *platformConfig, d time.Duration) *ServiceError {
-	if d <= 0 {
-		return invalidArg("sticky_ttl: must be > 0")
+	if d < 0 {
+		return invalidArg("sticky_ttl: must be >= 0")
 	}
 	cfg.StickyTTLNs = int64(d)
 	return nil
@@ -517,9 +518,8 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 		return nil, svcErr
 	}
 
-	// Replace in topology pool.
-	if err := s.Pool.ReplacePlatform(plat); err != nil {
-		return nil, internal("replace platform in pool", err)
+	if err := s.replacePlatform(plat); err != nil {
+		return nil, err
 	}
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
@@ -539,6 +539,7 @@ func (s *ControlPlaneService) DeletePlatform(id string) error {
 		return internal("delete platform", err)
 	}
 	s.Pool.UnregisterPlatform(id)
+	s.Router.ResetPlatformState(id)
 	return nil
 }
 
@@ -558,12 +559,32 @@ func (s *ControlPlaneService) ResetPlatformToDefault(id string) (*PlatformRespon
 		return nil, svcErr
 	}
 
-	if err := s.Pool.ReplacePlatform(plat); err != nil {
-		return nil, internal("replace platform in pool", err)
+	if err := s.replacePlatform(plat); err != nil {
+		return nil, err
 	}
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
 	return &r, nil
+}
+
+func (s *ControlPlaneService) replacePlatform(next *platform.Platform) error {
+	previous, ok := s.Pool.GetPlatform(next.ID)
+	if !ok {
+		return notFound("platform not found")
+	}
+	wasManual := previous.AllocationPolicy == platform.AllocationPolicyManual
+	nowManual := next.AllocationPolicy == platform.AllocationPolicyManual
+	if err := s.Pool.ReplacePlatform(next); err != nil {
+		return internal("replace platform in pool", err)
+	}
+	if wasManual != nowManual {
+		if wasManual {
+			s.Router.ClearManualAccounts(next.ID)
+		} else {
+			s.Router.DeleteAllLeases(next.ID)
+		}
+	}
+	return nil
 }
 
 // RebuildPlatformView triggers a full rebuild of the platform's routable view.

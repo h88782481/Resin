@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/scanloop"
 )
 
@@ -71,6 +72,7 @@ func (c *LeaseCleaner) sweep() {
 		return true
 	})
 	if len(states) == 0 {
+		c.router.pruneExpiredManualPaths()
 		return
 	}
 
@@ -101,6 +103,7 @@ func (c *LeaseCleaner) sweep() {
 		}(item.platID, item.state)
 	}
 	wg.Wait()
+	c.router.pruneExpiredManualPaths()
 }
 
 func (c *LeaseCleaner) sweepPlatformState(platID string, state *PlatformRoutingState, nowNs int64) {
@@ -113,14 +116,14 @@ func (c *LeaseCleaner) sweepPlatformState(platID string, state *PlatformRoutingS
 		default:
 		}
 
-		if lease.ExpiryNs < nowNs {
+		if model.LeaseExpired(lease.ExpiryNs, nowNs) {
 			// Expired. Use Compute to verify and delete atomically.
 			state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
 				if !loaded {
 					return current, xsync.CancelOp
 				}
 				// Double-check expiry inside lock
-				if current.ExpiryNs < nowNs {
+				if model.LeaseExpired(current.ExpiryNs, nowNs) {
 					state.Leases.stats.Dec(current.EgressIP)
 
 					if c.router.onLeaseEvent != nil {
@@ -141,4 +144,5 @@ func (c *LeaseCleaner) sweepPlatformState(platID string, state *PlatformRoutingS
 		}
 		return true
 	})
+	c.router.sweepManualAccounts(platID, state, nowNs, c.stopCh)
 }

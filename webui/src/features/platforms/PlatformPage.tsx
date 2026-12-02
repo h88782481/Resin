@@ -179,7 +179,7 @@ export function PlatformPage() {
           {platforms.map((platform) => {
             const regionCount = platform.region_filters.length;
             const regexCount = platform.regex_filters.length;
-            const stickyTTL = formatGoDuration(platform.sticky_ttl, t("默认"));
+            const stickyTTL = platform.sticky_ttl === "0s" ? t("永久有效") : formatGoDuration(platform.sticky_ttl, t("默认"));
 
             return (
               <button
@@ -260,7 +260,7 @@ export function PlatformPage() {
                 <label className="field-label" htmlFor="create-sticky">
                   {t("租约保持时长（可选）")}
                 </label>
-                <Input id="create-sticky" placeholder={t("例如 168h")} {...createForm.register("sticky_ttl")} />
+                <Input id="create-sticky" placeholder={t("例如 168h，填 0 表示永久有效")} {...createForm.register("sticky_ttl")} />
               </div>
 
               <div className="field-group">
